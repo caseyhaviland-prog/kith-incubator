@@ -7,6 +7,7 @@
 //! files and ids are `vellum-v1*`. Hearth is our fine-tune of gpt-oss-120b, Inkwell our fine-tuned and trimmed
 //! Inkling-2-Small.
 
+pub mod biweave;
 pub mod contract;
 pub mod core;
 pub mod cpu;
