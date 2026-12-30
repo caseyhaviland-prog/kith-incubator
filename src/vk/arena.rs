@@ -95,12 +95,40 @@ impl Residency {
 /// | HOST_COHERENT (VRAM the host maps: gpu-host's heap 1), else the first HOST_VISIBLE | HOST_COHERENT one; refused when
 /// neither exists. Pure, so gpu-host's table is a test.
 pub fn residency(types: &[vk::MemoryType], heaps: &[vk::MemoryHeap], type_bits: u32) -> Result<Residency, String> {
+    residency_for_capacity(types, heaps, type_bits, 0)
+}
+
+/// Residency plan sized for `min_capacity`: prefers the first `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`
+/// type whose heap has at least `min_capacity` bytes, else the first `HOST_VISIBLE | HOST_COHERENT` type
+/// whose heap fits `min_capacity`, falling back to any matching type so callers enforce capacity checks.
+pub fn residency_for_capacity(
+    types: &[vk::MemoryType],
+    heaps: &[vk::MemoryHeap],
+    type_bits: u32,
+    min_capacity: u64,
+) -> Result<Residency, String> {
     let uma = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
     let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-    let pick = |want: vk::MemoryPropertyFlags| {
-        (0..types.len() as u32).find(|&t| t < 32 && type_bits & (1 << t) != 0 && types[t as usize].property_flags.contains(want))
+    let pick_fitting = |want: vk::MemoryPropertyFlags, require_fit: bool| {
+        (0..types.len() as u32).find(|&t| {
+            if t >= 32 || type_bits & (1 << t) == 0 {
+                return false;
+            }
+            let ty = &types[t as usize];
+            if !ty.property_flags.contains(want) {
+                return false;
+            }
+            if !require_fit {
+                return true;
+            }
+            heaps.get(ty.heap_index as usize).is_some_and(|h| h.size >= min_capacity)
+        })
     };
-    let memory_type = pick(uma).or_else(|| pick(host)).ok_or("no host-visible coherent memory type for storage buffers")?;
+    let memory_type = pick_fitting(uma, true)
+        .or_else(|| pick_fitting(host, true))
+        .or_else(|| pick_fitting(uma, false))
+        .or_else(|| pick_fitting(host, false))
+        .ok_or("no host-visible coherent memory type for storage buffers")?;
     let heap = types[memory_type as usize].heap_index;
     let h = heaps.get(heap as usize).ok_or_else(|| format!("memory type {memory_type} names heap {heap}, past the {} heaps", heaps.len()))?;
     let overflow = heaps
@@ -228,12 +256,14 @@ impl<'g> DeviceArena<'g> {
     /// One block (or a chain of slabs, each within the driver's largest allocation) of `capacity` bytes where the
     /// residency plan puts it (heap 1 VRAM on gpu-host), sized against that heap.
     pub fn new(gpu: &'g Gpu, label: &str, capacity: u64) -> VkRes<Self> {
-        Self::new_in(gpu, label, capacity, residency)
+        Self::new_in(gpu, label, capacity, residency_for_capacity)
     }
 
     /// One block of `capacity` bytes in host-cached memory: the staging a read of host-uncached VRAM is copied through.
     pub fn new_host_cached(gpu: &'g Gpu, label: &str, capacity: u64) -> VkRes<Self> {
-        Self::new_in(gpu, label, capacity, residency_cached)
+        Self::new_in(gpu, label, capacity, |types, heaps, bits, _| {
+            residency_cached(types, heaps, bits)
+        })
     }
 
     /// The block's memory type is HOST_CACHED: a host read of it is a cached read.
@@ -263,7 +293,7 @@ impl<'g> DeviceArena<'g> {
         gpu: &'g Gpu,
         label: &str,
         capacity: u64,
-        plan: fn(&[vk::MemoryType], &[vk::MemoryHeap], u32) -> Result<Residency, String>,
+        plan: fn(&[vk::MemoryType], &[vk::MemoryHeap], u32, u64) -> Result<Residency, String>,
     ) -> VkRes<Self> {
         let max_slab = if gpu.max_memory_allocation > 0 {
             (gpu.max_memory_allocation & !4095).max(4096)
@@ -287,7 +317,7 @@ impl<'g> DeviceArena<'g> {
         capacity: u64,
         slab_cap: u64,
         seg_threshold: u64,
-        plan: fn(&[vk::MemoryType], &[vk::MemoryHeap], u32) -> Result<Residency, String>,
+        plan: fn(&[vk::MemoryType], &[vk::MemoryHeap], u32, u64) -> Result<Residency, String>,
     ) -> VkRes<Self> {
         // Ask a probe buffer which types a storage buffer may live in.
         let bits = {
@@ -297,7 +327,7 @@ impl<'g> DeviceArena<'g> {
             r.memory_type_bits
         };
         let m = &gpu.memory;
-        let residency = plan(&m.memory_types[..m.memory_type_count as usize], &m.memory_heaps[..m.memory_heap_count as usize], bits)?;
+        let residency = plan(&m.memory_types[..m.memory_type_count as usize], &m.memory_heaps[..m.memory_heap_count as usize], bits, capacity)?;
         let (memory_type, heap, heap_size) = (residency.memory_type, residency.heap, residency.heap_size);
         if capacity > heap_size {
             return Err(format!("arena {label}: {capacity} bytes is past heap {heap} ({heap_size} bytes)"));
@@ -650,6 +680,34 @@ mod tests {
     }
 
     #[test]
+    fn residency_for_capacity_spills_past_small_bar_to_host_heap() {
+        use vk::MemoryPropertyFlags as F;
+        let dl = F::DEVICE_LOCAL;
+        let hv = F::HOST_VISIBLE | F::HOST_COHERENT;
+        let hc = F::HOST_CACHED;
+        let heaps = vec![
+            vk::MemoryHeap { size: 15 << 30, flags: vk::MemoryHeapFlags::DEVICE_LOCAL },
+            vk::MemoryHeap { size: 38 << 30, flags: vk::MemoryHeapFlags::empty() },
+            vk::MemoryHeap { size: 246 << 20, flags: vk::MemoryHeapFlags::DEVICE_LOCAL },
+        ];
+        let types = vec![
+            ty(dl, 0),
+            ty(hv, 1),
+            ty(hv | hc, 1),
+            ty(dl | hv, 2),
+        ];
+        let small = residency_for_capacity(&types, &heaps, 0b1111, 1 << 20).unwrap();
+        assert_eq!((small.memory_type, small.heap, small.vram), (3, 2, true));
+
+        let large = residency_for_capacity(&types, &heaps, 0b1111, 1 << 30).unwrap();
+        assert_eq!((large.memory_type, large.heap, large.vram), (1, 1, false));
+        assert!(large.heap_size >= (1 << 30));
+
+        let oversized = residency_for_capacity(&types, &heaps, 0b1111, 100 << 30).unwrap();
+        assert!(oversized.heap_size < (100 << 30));
+    }
+
+    #[test]
     fn live_handle_index_tracks_live_and_freed_vk_buffers() {
         use ash::vk::Handle;
         let mut idx = LiveHandleIndex::default();
@@ -706,7 +764,7 @@ mod tests {
     #[ignore = "SKIPPED (not run): opens a Vulkan device; run with -- --include-ignored where one is present"]
     fn arena_grows_across_slabs_and_reuses_on_reset() {
         let gpu = Gpu::open().expect("asked to run, but the device did not open");
-        let mut a = DeviceArena::new_in_with_slab_cap(&gpu, "multi-slab", 256 << 10, 64 << 10, u64::MAX, residency).unwrap();
+        let mut a = DeviceArena::new_in_with_slab_cap(&gpu, "multi-slab", 256 << 10, 64 << 10, u64::MAX, residency_for_capacity).unwrap();
         assert_eq!(a.slabs_committed(), (1, 64 << 10));
         let b0 = a.upload("b0", &vec![0x11u8; 48 << 10]).unwrap();
         let b1 = a.upload("b1", &vec![0x22u8; 48 << 10]).unwrap();
@@ -738,7 +796,7 @@ mod tests {
     #[ignore = "SKIPPED (not run): opens a Vulkan device; run with -- --include-ignored where one is present"]
     fn arena_recycles_freed_step_spans_without_growing() {
         let gpu = Gpu::open().expect("asked to run, but the device did not open");
-        let mut a = DeviceArena::new_in_with_slab_cap(&gpu, "recycle", 128 << 10, 64 << 10, u64::MAX, residency).unwrap();
+        let mut a = DeviceArena::new_in_with_slab_cap(&gpu, "recycle", 128 << 10, 64 << 10, u64::MAX, residency_for_capacity).unwrap();
         // Repeatedly allocate+free 48 KiB buffers across 10 iterations (480 KiB total > 128 KiB capacity)
         for i in 0..10u8 {
             let b = a.upload(&format!("iter_{i}"), &vec![i; 48 << 10]).unwrap();
@@ -752,7 +810,7 @@ mod tests {
     #[ignore = "SKIPPED (not run): opens a Vulkan device; run with -- --include-ignored where one is present"]
     fn arena_segregates_large_and_small_slabs() {
         let gpu = Gpu::open().expect("asked to run, but the device did not open");
-        let mut a = DeviceArena::new_in_with_slab_cap(&gpu, "seg", 128 << 10, 64 << 10, 32 << 10, residency).unwrap();
+        let mut a = DeviceArena::new_in_with_slab_cap(&gpu, "seg", 128 << 10, 64 << 10, 32 << 10, residency_for_capacity).unwrap();
         let mut pinned_small = Vec::new();
         for i in 0..10u8 {
             let big = a.upload(&format!("big_{i}"), &vec![i; 48 << 10]).unwrap();
