@@ -626,6 +626,59 @@ impl GlimmerBody {
             None,
         )
     }
+
+    /// Frozen-LLM multimodal forward + exact layer-0 input gradient `dL/dh0 [T, H]` for
+    /// Biweave `vision_proj` / `audio_proj` E2E training.
+    /// Scatters `vis_embeds [vis_rows.len(), H]` over post-`embed_norm` text hidden states `h0`
+    /// at `vis_rows`. When `vis_rows` is empty, runs identical text-only forward (`Delta-CE = 0`).
+    pub fn forward_multimodal_loss_and_dh0_on(
+        &self,
+        tokens: &[u32],
+        loss_mask: &[bool],
+        vis_embeds: &[f64],
+        vis_rows: &[usize],
+        backend: GlimmerBackend<'_>,
+    ) -> Result<(f64, usize, Vec<f64>)> {
+        let t = tokens.len();
+        let h = self.cfg.hidden_size;
+        let mut h0 = forward_embed_norm(&self.cfg, &self.embed_tokens, tokens)?;
+        if !vis_rows.is_empty() {
+            if vis_embeds.len() != vis_rows.len() * h {
+                bail!(
+                    "vis_embeds len ({}) != vis_rows.len()*H ({})",
+                    vis_embeds.len(),
+                    vis_rows.len() * h
+                );
+            }
+            for (i, &row) in vis_rows.iter().enumerate() {
+                if row >= t {
+                    bail!("vis_row {row} out of sequence bounds {t}");
+                }
+                h0[row * h..(row + 1) * h].copy_from_slice(&vis_embeds[i * h..(i + 1) * h]);
+            }
+        } else if !vis_embeds.is_empty() {
+            bail!("non-empty vis_embeds with empty vis_rows");
+        }
+        let empty_lora = GlimmerLora::empty(&self.cfg);
+        let (ce, _kl, n_sup, _grads, dh0_opt) = tail_ce_kl_loss_and_grads_with_ref_dh0_on(
+            &self.cfg,
+            0,
+            &self.layers,
+            &self.output_norm,
+            &self.lm_head,
+            tokens,
+            loss_mask,
+            &h0,
+            &empty_lora,
+            None,
+            0.0,
+            false,
+            None,
+            true,
+            backend,
+        )?;
+        Ok((ce, n_sup, dh0_opt.unwrap_or_else(|| vec![0.0f64; t * h])))
+    }
 }
 
 /// Shared embedding lookup + scaleless RMSNorm (`embd_norm`) entering layer 0.
@@ -1719,6 +1772,44 @@ pub(crate) fn tail_ce_kl_loss_and_grads_with_ref_on(
     cached_ref_sup_in: Option<&[f32]>,
     backend: GlimmerBackend<'_>,
 ) -> Result<(f64, f64, usize, GlimmerLoraGrads)> {
+    let (ce, kl, n_sup, grads, _) = tail_ce_kl_loss_and_grads_with_ref_dh0_on(
+        cfg,
+        start_layer,
+        layers,
+        output_norm,
+        lm_head,
+        tokens,
+        loss_mask,
+        h0,
+        lora,
+        keep_lora,
+        kl_beta,
+        need_kl_metric,
+        cached_ref_sup_in,
+        false,
+        backend,
+    )?;
+    Ok((ce, kl, n_sup, grads))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tail_ce_kl_loss_and_grads_with_ref_dh0_on(
+    cfg: &GlimmerConfig,
+    start_layer: usize,
+    layers: &[GlimmerLayer],
+    output_norm: &[f32],
+    lm_head: &Bf16Mat,
+    tokens: &[u32],
+    loss_mask: &[bool],
+    h0: &[f64],
+    lora: &GlimmerLora,
+    keep_lora: Option<&GlimmerLora>,
+    kl_beta: f64,
+    need_kl_metric: bool,
+    cached_ref_sup_in: Option<&[f32]>,
+    return_dh0: bool,
+    backend: GlimmerBackend<'_>,
+) -> Result<(f64, f64, usize, GlimmerLoraGrads, Option<Vec<f64>>)> {
     let t = tokens.len();
     if t < 2 {
         bail!("need at least 2 tokens for causal LM loss");
@@ -1730,7 +1821,12 @@ pub(crate) fn tail_ce_kl_loss_and_grads_with_ref_on(
     let n_sup = sup_positions.len();
     let mut grads = GlimmerLoraGrads::zeros_like(lora);
     if n_sup == 0 {
-        return Ok((0.0, 0.0, 0, grads));
+        let dh0 = if return_dh0 {
+            Some(vec![0.0f64; t * cfg.hidden_size])
+        } else {
+            None
+        };
+        return Ok((0.0, 0.0, 0, grads, dh0));
     }
 
     let v = cfg.vocab_size;
@@ -1863,15 +1959,21 @@ pub(crate) fn tail_ce_kl_loss_and_grads_with_ref_on(
         &mut d_x,
     );
 
-    let mut first_trainable = cfg.num_hidden_layers;
-    for (l, ll) in lora.layers.iter().enumerate() {
-        if l >= start_layer && ll.has_any() {
-            first_trainable = l;
-            break;
+    let mut first_trainable = if return_dh0 {
+        start_layer
+    } else {
+        cfg.num_hidden_layers
+    };
+    if !return_dh0 {
+        for (l, ll) in lora.layers.iter().enumerate() {
+            if l >= start_layer && ll.has_any() {
+                first_trainable = l;
+                break;
+            }
         }
-    }
-    if first_trainable == cfg.num_hidden_layers {
-        return Ok((total_ce * inv_n, total_kl * inv_n, n_sup, grads));
+        if first_trainable == cfg.num_hidden_layers {
+            return Ok((total_ce * inv_n, total_kl * inv_n, n_sup, grads, None));
+        }
     }
 
     let n_heads = cfg.num_attention_heads;
@@ -2184,7 +2286,8 @@ pub(crate) fn tail_ce_kl_loss_and_grads_with_ref_on(
         d_x = d_inp_sa;
     }
 
-    Ok((total_ce * inv_n, total_kl * inv_n, n_sup, grads))
+    let dh0 = if return_dh0 { Some(d_x) } else { None };
+    Ok((total_ce * inv_n, total_kl * inv_n, n_sup, grads, dh0))
 }
 
 pub(crate) struct LayerCache {
@@ -2576,6 +2679,27 @@ impl LayerLora {
 }
 
 impl GlimmerLora {
+    /// Frozen-body placeholder with zero active LoRA adapters (used when backpropagating
+    /// strictly into Layer-0 multimodal projector embeddings `d_h0`).
+    pub fn empty(cfg: &GlimmerConfig) -> Self {
+        Self {
+            rank: 0,
+            alpha: 0.0,
+            layers: (0..cfg.num_hidden_layers)
+                .map(|_| LayerLora {
+                    q: None,
+                    k: None,
+                    v: None,
+                    gate: None,
+                    o: None,
+                    ff_gate: None,
+                    ff_up: None,
+                    ff_down: None,
+                })
+                .collect(),
+        }
+    }
+
     pub fn init(
         cfg: &GlimmerConfig,
         rank: usize,
