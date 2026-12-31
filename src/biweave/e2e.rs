@@ -10,6 +10,10 @@ use anyhow::{ensure, Result};
 use crate::glimmer::body::{GlimmerBackend, GlimmerBody};
 
 use super::projector::{ProjectorAdamW, VisionProjector};
+pub use super::dory2_e2e::{
+    dory2_e2e_projector_step, validate_dory2_projector_radial_guard, Dory2Body, Dory2Config,
+    Dory2LayerType, DORY2_GAMMA_RMS_MAX, DORY2_GAMMA_RMS_MIN,
+};
 
 /// One complete Stage-1A end-to-end multimodal projector update step through a frozen
 /// `GlimmerBody` (Muse Glimmer 1.5). Zero LLM weights are modified; gradients flow strictly

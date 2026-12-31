@@ -254,8 +254,9 @@ pub fn gate_admission(
 
     // 7. Episode provenance, split, completeness, bootstrap boundary, anti-grafting, and witness screening.
     let mut episode_index: HashMap<(&str, usize), &EpisodeRecord> = HashMap::new();
-    // Maps normalized thinking_sha256 -> (draw_id, normalized public_sha256) to detect spliced reasoning.
-    let mut thinking_provenance: HashMap<String, (&str, String)> = HashMap::new();
+    // Maps normalized thinking_sha256 -> (draw_id, normalized public_sha256, normalized media_sha256)
+    // to detect spliced reasoning across outputs or across different multimodal payloads.
+    let mut thinking_provenance: HashMap<String, (&str, String, String)> = HashMap::new();
 
     for ep in episodes {
         let key = (ep.episode_id.as_str(), ep.turn_index);
@@ -341,19 +342,45 @@ pub fn gate_admission(
             }
         }
 
-        // Anti-grafting: reuse of the same thinking digest with a mismatched public output.
+        // Optional multimodal payload provenance & witness non-contamination screening.
+        let media_norm = match ep.media_sha256.as_deref() {
+            Some(raw) => {
+                let m = raw.trim().to_ascii_lowercase();
+                if m.is_empty() || m == EMPTY_SHA256 {
+                    violations.push(format!(
+                        "episode ({}, turn {}) refused: empty media_sha256 detected",
+                        ep.episode_id, ep.turn_index
+                    ));
+                } else if witness_hashes.contains(m.as_str()) {
+                    violations.push(format!(
+                        "witness contamination: episode ({}, turn {}) media_sha256 matches locked witness",
+                        ep.episode_id, ep.turn_index
+                    ));
+                }
+                m
+            }
+            None => String::new(),
+        };
+
+        // Anti-grafting: reuse of the same thinking digest with a mismatched public output or media payload.
         let thinking_norm = ep.thinking_sha256.trim().to_ascii_lowercase();
         let public_norm = ep.public_sha256.trim().to_ascii_lowercase();
         if !thinking_norm.is_empty() && !ep.draw_id.trim().is_empty() {
-            if let Some((prev_draw, prev_public)) = thinking_provenance.get(&thinking_norm) {
+            if let Some((prev_draw, prev_public, prev_media)) = thinking_provenance.get(&thinking_norm) {
                 if *prev_public != public_norm {
                     violations.push(format!(
                         "grafted turn ({}, turn {}): thinking_sha256 '{}' reused from draw '{}' with mismatched public output",
                         ep.episode_id, ep.turn_index, ep.thinking_sha256, prev_draw
                     ));
                 }
+                if *prev_media != media_norm {
+                    violations.push(format!(
+                        "grafted turn ({}, turn {}): thinking_sha256 '{}' reused from draw '{}' with mismatched media_sha256",
+                        ep.episode_id, ep.turn_index, ep.thinking_sha256, prev_draw
+                    ));
+                }
             } else {
-                thinking_provenance.insert(thinking_norm, (ep.draw_id.as_str(), public_norm));
+                thinking_provenance.insert(thinking_norm, (ep.draw_id.as_str(), public_norm, media_norm));
             }
         }
 
