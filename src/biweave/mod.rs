@@ -19,6 +19,8 @@ pub mod audio_trunk;
 pub mod cli;
 pub mod config;
 pub mod distill;
+pub mod dory2_e2e;
 pub mod e2e;
 pub mod projector;
+pub mod provenance;
 pub mod trunk;

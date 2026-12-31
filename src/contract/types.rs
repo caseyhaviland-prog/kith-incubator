@@ -208,6 +208,10 @@ pub struct EpisodeRecord {
     /// Optional rendered token count of this turn for gradient-mass accounting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_tokens: Option<usize>,
+    /// Optional SHA-256 digest of attached multimodal payload(s) for Whole-True-Shape anti-grafting
+    /// and witness media non-contamination screening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_sha256: Option<String>,
 }
 
 /// Observable action taken by the model during a turn.

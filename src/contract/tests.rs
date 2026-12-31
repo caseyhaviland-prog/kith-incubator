@@ -107,6 +107,7 @@ fn sample_episode(episode_id: &str, turn_index: usize, draw_id: &str, prompt: &s
         public_draw_id: Some(draw_id.to_string()),
         prompt_text: Some(prompt.to_string()),
         turn_tokens: Some(400),
+        media_sha256: None,
     }
 }
 
@@ -638,4 +639,33 @@ fn refuses_duplicate_ids_and_saturates_large_counts() {
     let v_m2 = sample_verdict("ep-max", 1, ObservableAct::EditCode, TaskState::Complete, "code-oracle-v1.0");
     let mass = CapabilityMassReport::compute(&[ep_max, ep_max2], &[v_m1, v_m2]);
     assert_eq!(mass.exercise.tokens, usize::MAX);
+}
+
+#[test]
+fn multimodal_media_sha256_anti_grafting_and_witness_screening() {
+    let sit = sample_sit(false, vec![sample_pack("pack-mm", PackScope::Public)]);
+
+    // 1. Valid multimodal episode passes
+    let mut ep_ok = sample_episode("ep-mm", 0, "draw-mm-1", "Inspect audio clip 1");
+    ep_ok.media_sha256 = Some(sha256_hex_bytes(b"wav:clip-1"));
+    let v_ok = sample_verdict("ep-mm", 0, ObservableAct::Respond, TaskState::Complete, "code-oracle-v1.0");
+    assert!(gate_admission(&sit, &[ep_ok.clone()], &[v_ok.clone()], &[]).is_ok());
+
+    // 2. Splicing the exact same thinking_sha256 onto a different media_sha256 MUST fail closed
+    let mut ep_graft = sample_episode("ep-mm", 1, "draw-mm-2", "Inspect audio clip 2");
+    ep_graft.thinking_sha256 = ep_ok.thinking_sha256.clone();
+    ep_graft.public_sha256 = ep_ok.public_sha256.clone();
+    ep_graft.media_sha256 = Some(sha256_hex_bytes(b"wav:clip-2-different"));
+    let v_graft = sample_verdict("ep-mm", 1, ObservableAct::Respond, TaskState::Complete, "code-oracle-v1.0");
+    let errs = gate_admission(&sit, &[ep_ok, ep_graft], &[v_ok, v_graft], &[])
+        .expect_err("spliced thinking across different media_sha256 must be refused");
+    assert!(errs.iter().any(|e| e.contains("mismatched media_sha256")));
+
+    // 3. Empty media_sha256 (SHA-256 of "") MUST fail closed
+    let mut ep_empty = sample_episode("ep-mm-empty", 0, "draw-mm-3", "Inspect empty media");
+    ep_empty.media_sha256 = Some(sha256_hex_bytes(b""));
+    let v_empty = sample_verdict("ep-mm-empty", 0, ObservableAct::Respond, TaskState::Complete, "code-oracle-v1.0");
+    let errs_e = gate_admission(&sit, &[ep_empty], &[v_empty], &[])
+        .expect_err("empty media_sha256 must be refused");
+    assert!(errs_e.iter().any(|e| e.contains("empty media_sha256")));
 }
