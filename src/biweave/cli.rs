@@ -23,7 +23,7 @@ use safetensors::tensor::Dtype;
 use safetensors::SafeTensors;
 use serde::Serialize;
 
-use super::config::AdapterNormMode;
+use super::config::{BiweaveModality, TargetLlm};
 use super::distill::{cosine_distill_loss_and_grad, distill_step};
 use super::projector::{ProjectorAdamW, VisionProjector};
 
@@ -32,18 +32,23 @@ pub struct BiweaveDistillCli {
     /// One or more matched-grid feature shards (.safetensors with `student_features` & `teacher_features`)
     #[arg(long = "shard", required = true)]
     pub shards: Vec<PathBuf>,
-    /// Output projector safetensors path (loadable by annul `BiweaveVisionPipeline`)
+    /// Output projector safetensors path (loadable by annul `BiweaveVisionPipeline` / `BiweaveAudioPipeline`)
     #[arg(long)]
     pub out: PathBuf,
-    /// Target LLM architecture: `muse` (H=6656 WeightlessRmsNorm) or `oss120b` (H=2880 LearnedGammaRmsNorm)
+    /// Target LLM architecture: `muse` (H=6656 WeightlessRmsNorm), `oss120b` (H=2880 LearnedGamma 0.08),
+    /// or `dory2` (H=3072 LearnedGamma 0.020, Tetractys v4)
     #[arg(long, default_value = "muse")]
     pub target: String,
+    /// Modality projector contract: `vision` (`vision_proj.*`, in=4608) or `audio` (`audio_proj.*`, in=1024)
+    #[arg(long, default_value = "vision")]
+    pub modality: String,
     /// Optional existing projector checkpoint to resume from
     #[arg(long)]
     pub resume: Option<PathBuf>,
-    /// Initial learned RMS gamma (used only when --target oss120b; set to mean_tok_rms(token_embd))
-    #[arg(long, default_value_t = 0.08)]
-    pub gamma_init: f64,
+    /// Optional initial learned RMS gamma override (defaults to target's measured embed_tokens RMS:
+    /// oss120b=0.08, dory2=0.020, muse=1.0)
+    #[arg(long)]
+    pub gamma_init: Option<f64>,
     /// Mini-batch size in merged tokens per optimizer step
     #[arg(long, default_value_t = 256)]
     pub batch_tokens: usize,
@@ -73,6 +78,7 @@ pub struct BiweaveDistillCli {
 #[derive(Debug, Clone, Serialize)]
 pub struct BiweaveDistillReceipt {
     pub target: String,
+    pub modality: String,
     pub in_dim: usize,
     pub out_dim: usize,
     pub norm_mode: String,
@@ -250,11 +256,11 @@ pub fn run_biweave_distill_cli(cli: BiweaveDistillCli) -> Result<BiweaveDistillR
     ensure!(cli.epochs > 0 && cli.batch_tokens > 0, "epochs and batch_tokens must be > 0");
     ensure!(cli.val_frac >= 0.0 && cli.val_frac < 0.5, "val_frac must be in [0.0, 0.5)");
 
-    let norm_mode = match cli.target.to_ascii_lowercase().as_str() {
-        "muse" | "muse-glimmer" | "glimmer" => AdapterNormMode::WeightlessRmsNorm,
-        "oss120b" | "oss" | "hearth" => AdapterNormMode::LearnedGammaRmsNorm,
-        other => bail!("unsupported --target `{other}` (expected `muse` or `oss120b`)"),
-    };
+    let target = TargetLlm::parse(&cli.target)?;
+    let modality = BiweaveModality::parse(&cli.modality)?;
+    let norm_mode = target.norm_mode();
+    let gamma_init = cli.gamma_init.unwrap_or_else(|| target.default_gamma_init());
+    let norm_eps = target.rms_norm_eps();
 
     let (total_tokens, in_dim, out_dim, student, teacher) = load_feature_shards(&cli.shards)?;
     ensure!(total_tokens >= 2, "need at least 2 tokens to train");
@@ -280,16 +286,17 @@ pub fn run_biweave_distill_cli(cli: BiweaveDistillCli) -> Result<BiweaveDistillR
     }
 
     let mut proj = if let Some(ref res_p) = cli.resume {
-        let loaded = VisionProjector::load_safetensors(res_p, 1e-5)?;
+        let mut loaded = VisionProjector::load_safetensors(res_p, norm_eps)?;
         ensure!(
             loaded.in_dim == in_dim && loaded.out_dim == out_dim,
             "resume checkpoint dims ({},{}) != shard dims ({in_dim},{out_dim})",
             loaded.in_dim,
             loaded.out_dim
         );
+        loaded.modality = modality;
         loaded
     } else {
-        VisionProjector::new_init(in_dim, out_dim, norm_mode, 1e-5, cli.gamma_init, cli.seed)
+        VisionProjector::new_for_modality(modality, in_dim, out_dim, norm_mode, norm_eps, gamma_init, cli.seed)
     };
 
     let (init_val_loss, init_val_cos, _, _, _) =
@@ -349,7 +356,8 @@ pub fn run_biweave_distill_cli(cli: BiweaveDistillCli) -> Result<BiweaveDistillR
     proj.save_safetensors(Path::new(&cli.out))?;
 
     Ok(BiweaveDistillReceipt {
-        target: cli.target,
+        target: target.as_str().to_string(),
+        modality: modality.as_str().to_string(),
         in_dim,
         out_dim,
         norm_mode: format!("{norm_mode:?}"),
@@ -424,8 +432,9 @@ mod tests {
             shards: vec![shard_path],
             out: out_path.clone(),
             target: "muse".to_string(),
+            modality: "vision".to_string(),
             resume: None,
-            gamma_init: 0.08,
+            gamma_init: None,
             batch_tokens: 8,
             epochs: 25,
             lr: 2e-2,
@@ -438,6 +447,7 @@ mod tests {
         .unwrap();
 
         assert!(out_path.is_file());
+        assert_eq!(receipt.modality, "vision");
         assert!(
             receipt.final_val_cos_sim > 0.90 && receipt.final_val_cos_sim > receipt.init_val_cos_sim + 0.5,
             "held-out val cosine failed to lift: init={:.4} final={:.4}",
@@ -446,6 +456,89 @@ mod tests {
         );
         assert!((receipt.pred_rms_mean - 1.0).abs() < 1e-3);
         let loaded = VisionProjector::load_safetensors(&out_path, 1e-5).unwrap();
+        assert_eq!(loaded.modality, BiweaveModality::Vision);
+        assert_eq!(loaded.in_dim, in_dim);
+        assert_eq!(loaded.out_dim, out_dim);
+    }
+
+    #[test]
+    fn biweave_distill_cli_audio_dory2_roundtrip_and_val_convergence() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard_path = dir.path().join("audio_shard0.safetensors");
+        let out_path = dir.path().join("dory2_audio_proj.safetensors");
+
+        let n = 32usize;
+        let in_dim = 16usize;
+        let out_dim = 12usize;
+        let student_f32: Vec<f32> = (0..n * in_dim)
+            .map(|i| (((i * 13 + 5) as f32) * 0.21).cos())
+            .collect();
+        let mut teacher_f32 = vec![0.0f32; n * out_dim];
+        for r in 0..n {
+            let mut sq = 0.0f32;
+            for o in 0..out_dim {
+                let mut acc = 0.0f32;
+                for k in 0..in_dim {
+                    let w = (((o * 29 + k * 11) as f32) * 0.17).sin() * 0.4;
+                    acc += student_f32[r * in_dim + k] * w;
+                }
+                teacher_f32[r * out_dim + o] = acc;
+                sq += acc * acc;
+            }
+            // Scale teacher targets to Dory2's measured embed_tokens RMS (~0.020)
+            let inv = 0.020f32 / (sq / out_dim as f32 + 1e-5).sqrt();
+            for o in 0..out_dim {
+                teacher_f32[r * out_dim + o] *= inv;
+            }
+        }
+
+        let sb: Vec<u8> = student_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let tb: Vec<u8> = teacher_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut map = BTreeMap::new();
+        map.insert(
+            "student_features".to_string(),
+            TensorView::new(Dtype::F32, vec![n, in_dim], &sb).unwrap(),
+        );
+        map.insert(
+            "teacher_features".to_string(),
+            TensorView::new(Dtype::F32, vec![n, out_dim], &tb).unwrap(),
+        );
+        let bytes = safetensors::serialize(&map, None).unwrap();
+        std::fs::write(&shard_path, bytes).unwrap();
+
+        let receipt = run_biweave_distill_cli(BiweaveDistillCli {
+            shards: vec![shard_path],
+            out: out_path.clone(),
+            target: "dory2".to_string(),
+            modality: "audio".to_string(),
+            resume: None,
+            gamma_init: None,
+            batch_tokens: 8,
+            epochs: 25,
+            lr: 2e-2,
+            warmup_steps: 5,
+            weight_decay_fc2: 1e-2,
+            grad_clip: 1.0,
+            val_frac: 0.2,
+            seed: 11,
+        })
+        .unwrap();
+
+        assert!(out_path.is_file());
+        assert_eq!(receipt.target, "dory2");
+        assert_eq!(receipt.modality, "audio");
+        assert!(
+            receipt.final_val_cos_sim > 0.90 && receipt.final_val_cos_sim > receipt.init_val_cos_sim + 0.5,
+            "Dory2 audio held-out val cosine failed to lift: init={:.4} final={:.4}",
+            receipt.init_val_cos_sim,
+            receipt.final_val_cos_sim
+        );
+        let raw = std::fs::read(&out_path).unwrap();
+        let st = SafeTensors::deserialize(&raw).unwrap();
+        assert!(st.tensor("audio_proj.fc1.weight").is_ok());
+        assert!(st.tensor("audio_proj.norm.gamma").is_ok());
+        let loaded = VisionProjector::load_safetensors(&out_path, 1e-5).unwrap();
+        assert_eq!(loaded.modality, BiweaveModality::Audio);
         assert_eq!(loaded.in_dim, in_dim);
         assert_eq!(loaded.out_dim, out_dim);
     }

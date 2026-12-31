@@ -1,17 +1,131 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Canonical Biweave v0.2.0 Qwen4-35B-A3B ViT & Per-LLM Adapter configuration.
+//! Canonical Biweave v0.2.0 Qwen4-35B-A3B ViT, Qwen3-ASR-1.7B AuT & Per-LLM Adapter configuration.
 
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdapterNormMode {
     /// Muse Glimmer 1.5 (H=6656): text tokens undergo weightless RMSNorm (RMS=1.0, eps=1e-5);
-    /// vision tokens scatter after embed_norm, so vision_proj ends with weightless RMSNorm.
+    /// multimodal tokens scatter after embed_norm, so projector ends with weightless RMSNorm.
     WeightlessRmsNorm,
-    /// oss120b / Hearth (H=2880): raw Q8_0 token_embd enters layer 0 with NO embedding RMSNorm
-    /// (empirical RMS ~0.04-0.12). vision_proj ends with RMSNorm * learned_gamma(init=sigma_emb).
+    /// Unnormalized residual-stream LLMs (e.g. oss120b H=2880 RMS~0.08, Dory2/Tetractys v4
+    /// H=3072 measured embed_tokens RMS=0.019915 / p50=0.020216): projector ends with
+    /// RMSNorm(eps) * learned_gamma initialized to empirical mean_tok_rms(embed_tokens).
     LearnedGammaRmsNorm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BiweaveModality {
+    Vision,
+    Audio,
+}
+
+impl BiweaveModality {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "vision" | "image" | "video" => Ok(Self::Vision),
+            "audio" | "hearing" | "speech" => Ok(Self::Audio),
+            other => bail!("unsupported --modality `{other}` (expected `vision` or `audio`)"),
+        }
+    }
+
+    #[inline]
+    pub const fn in_dim(self) -> usize {
+        match self {
+            Self::Vision => 4608,
+            Self::Audio => 1024,
+        }
+    }
+
+    #[inline]
+    pub const fn tensor_prefix(self) -> &'static str {
+        match self {
+            Self::Vision => "vision_proj",
+            Self::Audio => "audio_proj",
+        }
+    }
+
+    #[inline]
+    pub const fn format_tag(self) -> &'static str {
+        match self {
+            Self::Vision => "vision_proj_v1",
+            Self::Audio => "audio_proj_v1",
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vision => "vision",
+            Self::Audio => "audio",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetLlm {
+    /// Muse Glimmer 1.5 (H=6656, WeightlessRmsNorm RMS=1.0, eps=1e-5)
+    Muse,
+    /// oss120b / Hearth (H=2880, LearnedGammaRmsNorm gamma_init=0.08, eps=1e-5)
+    Oss120b,
+    /// Dory 2.0-4B / Tetractys v4 (H=3072, NoPE, LearnedGammaRmsNorm gamma_init=0.020, eps=1e-5)
+    /// Exact measured `model.embed_tokens.weight` RMS on rows 0..4096: mean=0.019915, p50=0.020216.
+    Dory2,
+}
+
+impl TargetLlm {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "muse" | "muse-glimmer" | "muse_glimmer_1.5" | "glimmer" => Ok(Self::Muse),
+            "oss120b" | "oss" | "hearth" => Ok(Self::Oss120b),
+            "dory2" | "dory" | "tetractys" | "tetractys-v4" | "tetractys_v4" => Ok(Self::Dory2),
+            other => bail!("unsupported --target `{other}` (expected `muse`, `oss120b`, or `dory2`)"),
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Muse => "muse_glimmer_1.5",
+            Self::Oss120b => "oss120b",
+            Self::Dory2 => "dory2",
+        }
+    }
+
+    #[inline]
+    pub const fn hidden_size(self) -> usize {
+        match self {
+            Self::Muse => 6656,
+            Self::Oss120b => 2880,
+            Self::Dory2 => 3072,
+        }
+    }
+
+    #[inline]
+    pub const fn rms_norm_eps(self) -> f64 {
+        1e-5
+    }
+
+    #[inline]
+    pub const fn norm_mode(self) -> AdapterNormMode {
+        match self {
+            Self::Muse => AdapterNormMode::WeightlessRmsNorm,
+            Self::Oss120b | Self::Dory2 => AdapterNormMode::LearnedGammaRmsNorm,
+        }
+    }
+
+    #[inline]
+    pub const fn default_gamma_init(self) -> f64 {
+        match self {
+            Self::Muse => 1.0,
+            Self::Oss120b => 0.08,
+            Self::Dory2 => 0.020,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +174,14 @@ impl BiweaveVisionConfig {
         let mut c = Self::for_muse_glimmer_15();
         c.text_hidden_size = 2880;
         c.adapter_norm_mode = AdapterNormMode::LearnedGammaRmsNorm;
+        c
+    }
+
+    pub fn for_dory2() -> Self {
+        let mut c = Self::for_muse_glimmer_15();
+        c.text_hidden_size = 3072;
+        c.adapter_norm_mode = AdapterNormMode::LearnedGammaRmsNorm;
+        c.adapter_norm_eps = 1e-5;
         c
     }
 

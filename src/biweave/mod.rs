@@ -6,10 +6,12 @@
 //!   ignoring 4 native Qwen4 `merger.linear_fc{1,2}.*` tensors) with FP32-summed Conv2d fast path.
 //! - Track 2 (Audio): Frozen 393-tensor `Qwen/Qwen3-ASR-1.7B` AuT trunk (`thinker.audio_tower.*`,
 //!   ignoring 4 native `proj{1,2}.*` tensors) with 12.5 Hz `8x` Conv2d downsampling clock.
-//! - Per-LLM trainable 2-layer MLP `vision_proj` (`4608 -> exact erf GELU -> llm_hidden`)
-//!   with target-specific output RMSNorm calibration:
+//! - Per-LLM trainable 2-layer MLP `vision_proj` (`4608 -> exact erf GELU -> H`) and
+//!   `audio_proj` (`1024 -> exact erf GELU -> H`) with target-specific output RMSNorm calibration:
 //!   * `Muse Glimmer 1.5` (`H=6656`): weightless RMSNorm (`RMS=1.0`, `eps=1e-5`) + `fc2` decay.
-//!   * `oss120b` (`H=2880`): `RMSNorm(eps=1e-5) * learned_gamma` initialized to `mean_tok_rms`.
+//!   * `oss120b` (`H=2880`): `RMSNorm(eps=1e-5) * learned_gamma` initialized to `0.08`.
+//!   * `Dory 2.0-4B / Tetractys v4` (`H=3072`, NoPE): `RMSNorm(eps=1e-5) * learned_gamma`
+//!     initialized to `0.020` (measured `model.embed_tokens.weight` RMS: mean `0.019915`, p50 `0.020216`).
 //! - Stage-0 matched-grid (`(gh_m*28, gw_m*28)` vs `(gh_m*32, gw_m*32)`) Teacher-Student
 //!   cosine feature distillation + Stage-1A frozen-`GlimmerBody` Layer-0 `dh0` E2E backprop.
 
