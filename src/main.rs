@@ -174,6 +174,8 @@ enum Verb {
     NemochonkMtpSit(incubator::nemochonk_mtp::NemochonkMtpSitCli),
     /// Train LiteTree 2-gram candidate rescorer on unrolled NemoChonk-Nano MTP hidden states
     NemochonkMtpLitetree(incubator::nemochonk_mtp::NemochonkMtpLitetreeCli),
+    /// Biweave v0.2.0 Stage-0 matched-grid vision/audio projector distillation (`vision_proj` safetensors)
+    BiweaveDistill(incubator::biweave::cli::BiweaveDistillCli),
 }
 
 fn probe_cmd(margin_gib: String, dry_run: bool, local_shape: bool) -> u8 {
@@ -5000,6 +5002,10 @@ fn main() -> ExitCode {
         Verb::NemochonkMtpLitetree(a) => match incubator::nemochonk_mtp::run_litetree_cli(a) {
             Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
             Err(e) => { eprintln!("nemochonk-mtp-litetree: FAILED: {e:#}"); 1 }
+        },
+        Verb::BiweaveDistill(a) => match incubator::biweave::cli::run_biweave_distill_cli(a) {
+            Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); 0 }
+            Err(e) => { eprintln!("biweave-distill: FAILED: {e:#}"); 1 }
         },
     };
     ExitCode::from(code)
