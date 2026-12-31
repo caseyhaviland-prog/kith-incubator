@@ -1443,6 +1443,7 @@ static void load_librispeech_or_tsv_transcripts(
 struct TrainConfig {
   int32_t hidden_size = 6656;
   BiweaveAdapterNormMode norm_mode = BiweaveAdapterNormMode::WeightlessRmsNorm;
+  float rms_eps = 1e-5f;
   float gamma_init = 1.0f;
   float mse_weight = 0.0f;
   int32_t epochs = 12;
@@ -1493,6 +1494,7 @@ static int run_projector_training(
             << std::endl;
 
   GpuAudioProjector proj;
+  proj.eps = tcfg.rms_eps;
   proj.init(I, H, tcfg.norm_mode, tcfg.gamma_init, 42);
   const bool learned_gamma = (tcfg.norm_mode == BiweaveAdapterNormMode::LearnedGammaRmsNorm);
 
@@ -1640,7 +1642,7 @@ static int run_projector_training(
   if (!out_proj.empty()) {
     std::string err;
     BiweaveAudioProjector check;
-    if (!load_biweave_audio_projector_safetensors(out_proj, check, I, H, 1e-5f, err)) {
+    if (!load_biweave_audio_projector_safetensors(out_proj, check, I, H, tcfg.rms_eps, err)) {
       std::cerr << "Annul BiweaveAudioProjector self-check failed: " << err << "\n";
       return 1;
     }
@@ -1694,6 +1696,7 @@ int main(int argc, char** argv) {
   int32_t synth_clips = 30;
   TrainConfig tcfg;
 
+  bool set_hidden = false, set_norm = false, set_gamma = false, set_mse = false, set_eps = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--verify-parity") verify_parity = true;
@@ -1707,18 +1710,48 @@ int main(int argc, char** argv) {
     else if (a == "--out" && i + 1 < argc) out_proj = argv[++i];
     else if (a == "--teacher-features" && i + 1 < argc) teacher_features_path = argv[++i];
     else if (a == "--features-cache" && i + 1 < argc) features_cache_path = argv[++i];
-    else if (a == "--hidden-size" && i + 1 < argc) tcfg.hidden_size = std::atoi(argv[++i]);
+    else if (a == "--hidden-size" && i + 1 < argc) { tcfg.hidden_size = std::atoi(argv[++i]); set_hidden = true; }
+    else if (a == "--rms-eps" && i + 1 < argc) { tcfg.rms_eps = std::atof(argv[++i]); set_eps = true; }
     else if (a == "--norm" && i + 1 < argc) {
       std::string nm = argv[++i];
+      set_norm = true;
       if (nm == "learned-gamma" || nm == "learned_gamma") {
         tcfg.norm_mode = BiweaveAdapterNormMode::LearnedGammaRmsNorm;
       } else {
         tcfg.norm_mode = BiweaveAdapterNormMode::WeightlessRmsNorm;
       }
     }
-    else if (a == "--gamma-init" && i + 1 < argc) tcfg.gamma_init = std::atof(argv[++i]);
-    else if (a == "--mse-weight" && i + 1 < argc) tcfg.mse_weight = std::atof(argv[++i]);
-    else if (a == "--target" && i + 1 < argc) tcfg.target_tag = argv[++i];
+    else if (a == "--gamma-init" && i + 1 < argc) { tcfg.gamma_init = std::atof(argv[++i]); set_gamma = true; }
+    else if (a == "--mse-weight" && i + 1 < argc) { tcfg.mse_weight = std::atof(argv[++i]); set_mse = true; }
+    else if (a == "--target" && i + 1 < argc) {
+      std::string tg = argv[++i];
+      std::string tl = tg;
+      std::transform(tl.begin(), tl.end(), tl.begin(), ::tolower);
+      if (tl == "dory2" || tl == "dory" || tl == "tetractys" || tl == "tetractys-v4") {
+        tcfg.target_tag = "dory2";
+        if (!set_hidden) tcfg.hidden_size = 3072;
+        if (!set_norm) tcfg.norm_mode = BiweaveAdapterNormMode::LearnedGammaRmsNorm;
+        if (!set_eps) tcfg.rms_eps = 1e-5f;
+        if (!set_gamma) tcfg.gamma_init = 0.020f;  // measured Dory2.0-4B embed_tokens RMS (0.019915 / p50 0.020216)
+        if (!set_mse) tcfg.mse_weight = 0.1f;
+      } else if (tl == "oss120b" || tl == "oss" || tl == "hearth") {
+        tcfg.target_tag = "oss120b";
+        if (!set_hidden) tcfg.hidden_size = 2880;
+        if (!set_norm) tcfg.norm_mode = BiweaveAdapterNormMode::LearnedGammaRmsNorm;
+        if (!set_eps) tcfg.rms_eps = 1e-5f;
+        if (!set_gamma) tcfg.gamma_init = 0.08f;
+        if (!set_mse) tcfg.mse_weight = 0.1f;
+      } else if (tl == "muse" || tl == "muse-glimmer" || tl == "muse_glimmer_1.5" || tl == "glimmer") {
+        tcfg.target_tag = "muse_glimmer_1.5";
+        if (!set_hidden) tcfg.hidden_size = 6656;
+        if (!set_norm) tcfg.norm_mode = BiweaveAdapterNormMode::WeightlessRmsNorm;
+        if (!set_eps) tcfg.rms_eps = 1e-5f;
+        if (!set_gamma) tcfg.gamma_init = 1.0f;
+        if (!set_mse) tcfg.mse_weight = 0.0f;
+      } else {
+        tcfg.target_tag = tg;
+      }
+    }
     else if (a == "--max-seconds" && i + 1 < argc) max_seconds = std::atof(argv[++i]);
     else if (a == "--max-clips" && i + 1 < argc) max_clips = std::atoi(argv[++i]);
     else if (a == "--synth-clips" && i + 1 < argc) synth_clips = std::atoi(argv[++i]);

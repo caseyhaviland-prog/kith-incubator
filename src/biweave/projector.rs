@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Per-LLM trainable 2-layer MLP `vision_proj` (`4608 -> exact erf GELU -> llm_hidden`)
-//! with exact analytic backward pass, target-specific RMSNorm calibration (`RMS_BACK`),
+//! Per-LLM trainable 2-layer MLP multimodal projector (`vision_proj` 4608->H and `audio_proj` 1024->H)
+//! with exact erf GELU, exact analytic backward pass, target-specific RMSNorm calibration (`RMS_BACK`),
 //! decoupled AdamW, safetensors checkpointing, and f64 finite-difference gradcheck.
 
 use std::collections::BTreeMap;
@@ -13,7 +13,7 @@ use rand_chacha::ChaCha8Rng;
 use safetensors::tensor::{Dtype, TensorView};
 use safetensors::SafeTensors;
 
-use super::config::AdapterNormMode;
+use super::config::{AdapterNormMode, BiweaveModality, TargetLlm};
 
 /// Abramowitz-Stegun / IEEE-accurate erf(x) in f64 (max error < 1.5e-7; exact enough for f64 gradcheck).
 #[inline]
@@ -44,6 +44,7 @@ pub fn gelu_exact_deriv_f64(x: f64) -> f64 {
 
 #[derive(Debug, Clone)]
 pub struct VisionProjector {
+    pub modality: BiweaveModality,
     pub in_dim: usize,
     pub out_dim: usize,
     pub norm_mode: AdapterNormMode,
@@ -56,9 +57,13 @@ pub struct VisionProjector {
     pub fc2_w: Vec<f64>,
     /// `[out_dim]`
     pub fc2_b: Vec<f64>,
-    /// `[out_dim]` (active only for `LearnedGammaRmsNorm`, e.g., oss120b initialized to `mean_tok_rms`)
+    /// `[out_dim]` (active only for `LearnedGammaRmsNorm`, e.g., oss120b=0.08, Dory2=0.020)
     pub norm_gamma: Vec<f64>,
 }
+
+/// Unified alias for Vision (`vision_proj.*`, `in_dim=4608`) and Audio (`audio_proj.*`, `in_dim=1024`).
+pub type BiweaveProjector = VisionProjector;
+pub type AudioProjector = VisionProjector;
 
 #[derive(Debug, Clone)]
 pub struct ProjectorCache {
@@ -81,9 +86,31 @@ pub struct ProjectorGrads {
 }
 
 impl VisionProjector {
-    /// Deterministic Kaiming-style init; `gamma_init` is used only when `LearnedGammaRmsNorm`
-    /// (set to empirical `mean_tok_rms(token_embd.weight)` for `oss120b`).
+    /// Deterministic Kaiming-style init for Vision (`vision_proj.*`); `gamma_init` is used only
+    /// when `LearnedGammaRmsNorm` (set to empirical `mean_tok_rms(embed_tokens)`).
     pub fn new_init(
+        in_dim: usize,
+        out_dim: usize,
+        norm_mode: AdapterNormMode,
+        norm_eps: f64,
+        gamma_init: f64,
+        seed: u64,
+    ) -> Self {
+        Self::new_for_modality(
+            BiweaveModality::Vision,
+            in_dim,
+            out_dim,
+            norm_mode,
+            norm_eps,
+            gamma_init,
+            seed,
+        )
+    }
+
+    /// Deterministic Kaiming-style init with explicit modality (`Vision` -> `vision_proj.*`,
+    /// `Audio` -> `audio_proj.*`).
+    pub fn new_for_modality(
+        modality: BiweaveModality,
         in_dim: usize,
         out_dim: usize,
         norm_mode: AdapterNormMode,
@@ -103,6 +130,7 @@ impl VisionProjector {
         let s1 = (3.0 / in_dim as f64).sqrt() * 0.5;
         let s2 = (3.0 / out_dim as f64).sqrt() * 0.5;
         Self {
+            modality,
             in_dim,
             out_dim,
             norm_mode,
@@ -116,6 +144,19 @@ impl VisionProjector {
                 AdapterNormMode::LearnedGammaRmsNorm => vec![gamma_init; out_dim],
             },
         }
+    }
+
+    /// Convenience constructor matching canonical `(modality, target)` defaults (Muse/oss120b/Dory2).
+    pub fn new_for_target(modality: BiweaveModality, target: TargetLlm, seed: u64) -> Self {
+        Self::new_for_modality(
+            modality,
+            modality.in_dim(),
+            target.hidden_size(),
+            target.norm_mode(),
+            target.rms_norm_eps(),
+            target.default_gamma_init(),
+            seed,
+        )
     }
 
     pub fn forward(&self, x: &[f64], n_tokens: usize) -> Result<(Vec<f64>, ProjectorCache)> {
@@ -306,32 +347,37 @@ impl VisionProjector {
         let b_fc2_b = to_f32_bytes(&self.fc2_b);
         let b_gamma = to_f32_bytes(&self.norm_gamma);
 
+        let pfx = self.modality.tensor_prefix();
         let mut tensors: BTreeMap<String, TensorView<'_>> = BTreeMap::new();
         tensors.insert(
-            "vision_proj.fc1.weight".to_string(),
+            format!("{pfx}.fc1.weight"),
             TensorView::new(Dtype::BF16, vec![self.out_dim, self.in_dim], &b_fc1_w)?,
         );
         tensors.insert(
-            "vision_proj.fc1.bias".to_string(),
+            format!("{pfx}.fc1.bias"),
             TensorView::new(Dtype::F32, vec![self.out_dim], &b_fc1_b)?,
         );
         tensors.insert(
-            "vision_proj.fc2.weight".to_string(),
+            format!("{pfx}.fc2.weight"),
             TensorView::new(Dtype::BF16, vec![self.out_dim, self.out_dim], &b_fc2_w)?,
         );
         tensors.insert(
-            "vision_proj.fc2.bias".to_string(),
+            format!("{pfx}.fc2.bias"),
             TensorView::new(Dtype::F32, vec![self.out_dim], &b_fc2_b)?,
         );
         if self.norm_mode == AdapterNormMode::LearnedGammaRmsNorm {
             tensors.insert(
-                "vision_proj.norm.gamma".to_string(),
+                format!("{pfx}.norm.gamma"),
                 TensorView::new(Dtype::F32, vec![self.out_dim], &b_gamma)?,
             );
         }
 
         let mut meta = std::collections::HashMap::new();
-        meta.insert("biweave_format".to_string(), "vision_proj_v1".to_string());
+        meta.insert("format".to_string(), "biweave_v0.2.0".to_string());
+        meta.insert(
+            "biweave_format".to_string(),
+            self.modality.format_tag().to_string(),
+        );
         meta.insert(
             "norm_mode".to_string(),
             match self.norm_mode {
@@ -349,6 +395,12 @@ impl VisionProjector {
         let bytes = std::fs::read(path)
             .with_context(|| format!("failed to read projector safetensors {}", path.display()))?;
         let st = SafeTensors::deserialize(&bytes)?;
+        let modality = if st.tensor("audio_proj.fc1.weight").is_ok() {
+            BiweaveModality::Audio
+        } else {
+            BiweaveModality::Vision
+        };
+        let pfx = modality.tensor_prefix();
         let read_vec = |name: &str| -> Result<(Vec<usize>, Vec<f64>)> {
             let tv = st.tensor(name).with_context(|| format!("missing tensor {name}"))?;
             let shape = tv.shape().to_vec();
@@ -367,21 +419,23 @@ impl VisionProjector {
             Ok((shape, vals))
         };
 
-        let (s1, fc1_w) = read_vec("vision_proj.fc1.weight")?;
+        let (s1, fc1_w) = read_vec(&format!("{pfx}.fc1.weight"))?;
         ensure!(s1.len() == 2, "fc1.weight must be 2D");
         let (out_dim, in_dim) = (s1[0], s1[1]);
-        let (_, fc1_b) = read_vec("vision_proj.fc1.bias")?;
-        let (_, fc2_w) = read_vec("vision_proj.fc2.weight")?;
-        let (_, fc2_b) = read_vec("vision_proj.fc2.bias")?;
-        let (norm_mode, norm_gamma) = match st.tensor("vision_proj.norm.gamma") {
+        let (_, fc1_b) = read_vec(&format!("{pfx}.fc1.bias"))?;
+        let (_, fc2_w) = read_vec(&format!("{pfx}.fc2.weight"))?;
+        let (_, fc2_b) = read_vec(&format!("{pfx}.fc2.bias"))?;
+        let gamma_name = format!("{pfx}.norm.gamma");
+        let (norm_mode, norm_gamma) = match st.tensor(&gamma_name) {
             Ok(_) => {
-                let (_, g) = read_vec("vision_proj.norm.gamma")?;
+                let (_, g) = read_vec(&gamma_name)?;
                 (AdapterNormMode::LearnedGammaRmsNorm, g)
             }
             Err(_) => (AdapterNormMode::WeightlessRmsNorm, Vec::new()),
         };
 
         Ok(Self {
+            modality,
             in_dim,
             out_dim,
             norm_mode,
@@ -652,5 +706,50 @@ mod tests {
     #[test]
     fn gradcheck_oss120b_learned_gamma_rmsnorm() {
         run_gradcheck(AdapterNormMode::LearnedGammaRmsNorm);
+    }
+
+    #[test]
+    fn dory2_audio_projector_safetensors_contract_and_rms() {
+        let target = TargetLlm::Dory2;
+        assert_eq!(target.hidden_size(), 3072);
+        assert_eq!(target.norm_mode(), AdapterNormMode::LearnedGammaRmsNorm);
+        assert!((target.default_gamma_init() - 0.020).abs() < 1e-9);
+        assert!((target.rms_norm_eps() - 1e-5).abs() < 1e-12);
+
+        let proj = AudioProjector::new_for_modality(
+            BiweaveModality::Audio,
+            16,
+            12,
+            target.norm_mode(),
+            target.rms_norm_eps(),
+            target.default_gamma_init(),
+            99,
+        );
+        let x: Vec<f64> = (0..3 * 16).map(|i| ((i as f64) * 0.41).sin()).collect();
+        let (y, _) = proj.forward(&x, 3).unwrap();
+        let rms = (y.iter().map(|v| v * v).sum::<f64>() / (y.len() as f64)).sqrt();
+        assert!(
+            (rms - 0.020).abs() < 1e-3,
+            "Dory2 AudioProjector initial output RMS should match embed_tokens (~0.020), got {rms}"
+        );
+
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        proj.save_safetensors(tmp.path()).unwrap();
+        let raw = std::fs::read(tmp.path()).unwrap();
+        let st = SafeTensors::deserialize(&raw).unwrap();
+        assert!(st.tensor("audio_proj.fc1.weight").is_ok());
+        assert!(st.tensor("audio_proj.fc1.bias").is_ok());
+        assert!(st.tensor("audio_proj.fc2.weight").is_ok());
+        assert!(st.tensor("audio_proj.fc2.bias").is_ok());
+        assert!(st.tensor("audio_proj.norm.gamma").is_ok());
+        assert!(st.tensor("vision_proj.fc1.weight").is_err());
+
+        let loaded = AudioProjector::load_safetensors(tmp.path(), 1e-5).unwrap();
+        assert_eq!(loaded.modality, BiweaveModality::Audio);
+        assert_eq!(loaded.in_dim, 16);
+        assert_eq!(loaded.out_dim, 12);
+        assert_eq!(loaded.norm_mode, AdapterNormMode::LearnedGammaRmsNorm);
+        assert_eq!(loaded.norm_gamma.len(), 12);
+        assert!((loaded.norm_gamma[0] - 0.020).abs() < 1e-6);
     }
 }

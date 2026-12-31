@@ -1114,19 +1114,25 @@ static void preprocess_matched_grid(
 struct GpuVisionProjector {
   int32_t in_dim = 4608;
   int32_t out_dim = 6656;
+  BiweaveAdapterNormMode norm_mode = BiweaveAdapterNormMode::WeightlessRmsNorm;
   float eps = 1e-5f;
   size_t n_w1 = 0, n_w2 = 0;
 
-  float *w1 = nullptr, *b1 = nullptr, *w2 = nullptr, *b2 = nullptr;
-  float *gw1 = nullptr, *gb1 = nullptr, *gw2 = nullptr, *gb2 = nullptr;
+  float *w1 = nullptr, *b1 = nullptr, *w2 = nullptr, *b2 = nullptr, *gamma = nullptr;
+  float *gw1 = nullptr, *gb1 = nullptr, *gw2 = nullptr, *gb2 = nullptr, *ggamma = nullptr;
   float *mw1 = nullptr, *vw1 = nullptr, *mb1 = nullptr, *vb1 = nullptr;
   float *mw2 = nullptr, *vw2 = nullptr, *mb2 = nullptr, *vb2 = nullptr;
+  float *mgamma = nullptr, *vgamma = nullptr;
   float *d_norm_part = nullptr;
   int32_t step = 0;
 
-  void init(int32_t id, int32_t od, uint64_t seed) {
+  void init(int32_t id, int32_t od, uint64_t seed,
+            BiweaveAdapterNormMode mode = BiweaveAdapterNormMode::WeightlessRmsNorm,
+            float gamma_init = 1.0f, float rms_eps = 1e-5f) {
     in_dim = id;
     out_dim = od;
+    norm_mode = mode;
+    eps = rms_eps;
     n_w1 = static_cast<size_t>(od) * id;
     n_w2 = static_cast<size_t>(od) * od;
 
@@ -1150,6 +1156,12 @@ struct GpuVisionProjector {
     alloc_zero(&gw1, n_w1); alloc_zero(&gb1, od); alloc_zero(&gw2, n_w2); alloc_zero(&gb2, od);
     alloc_zero(&mw1, n_w1); alloc_zero(&vw1, n_w1); alloc_zero(&mb1, od); alloc_zero(&vb1, od);
     alloc_zero(&mw2, n_w2); alloc_zero(&vw2, n_w2); alloc_zero(&mb2, od); alloc_zero(&vb2, od);
+    if (norm_mode == BiweaveAdapterNormMode::LearnedGammaRmsNorm) {
+      std::vector<float> hg(static_cast<size_t>(od), gamma_init);
+      CUDA_CHECK(cudaMalloc(&gamma, static_cast<size_t>(od) * 4));
+      CUDA_CHECK(cudaMemcpy(gamma, hg.data(), static_cast<size_t>(od) * 4, cudaMemcpyHostToDevice));
+      alloc_zero(&ggamma, od); alloc_zero(&mgamma, od); alloc_zero(&vgamma, od);
+    }
     alloc_zero(&d_norm_part, 256);
   }
 
@@ -1163,13 +1175,18 @@ struct GpuVisionProjector {
     return s;
   }
 
-  // Save byte-compatible annul safetensors (BF16 weights + F32 biases, WeightlessRmsNorm)
-  bool save_safetensors(const fs::path& out_path) const {
-    std::vector<float> hw1(n_w1), hb1(out_dim), hw2(n_w2), hb2(out_dim);
+  // Save byte-compatible annul safetensors (BF16 weights + F32 biases + optional norm.gamma)
+  bool save_safetensors(const fs::path& out_path, const std::string& target_tag = "muse_glimmer_1.5") const {
+    std::vector<float> hw1(n_w1), hb1(out_dim), hw2(n_w2), hb2(out_dim), hgamma;
     CUDA_CHECK(cudaMemcpy(hw1.data(), w1, n_w1 * 4, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(hb1.data(), b1, out_dim * 4, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(hw2.data(), w2, n_w2 * 4, cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(hb2.data(), b2, out_dim * 4, cudaMemcpyDeviceToHost));
+    const bool has_gamma = (norm_mode == BiweaveAdapterNormMode::LearnedGammaRmsNorm && gamma != nullptr);
+    if (has_gamma) {
+      hgamma.resize(static_cast<size_t>(out_dim));
+      CUDA_CHECK(cudaMemcpy(hgamma.data(), gamma, static_cast<size_t>(out_dim) * 4, cudaMemcpyDeviceToHost));
+    }
 
     std::vector<uint16_t> bw1(n_w1), bw2(n_w2);
     for (size_t i = 0; i < n_w1; ++i) bw1[i] = f32_to_bf16_rn(hw1[i]);
@@ -1179,18 +1196,26 @@ struct GpuVisionProjector {
     const size_t s_b1 = static_cast<size_t>(out_dim) * 4u;
     const size_t s_w2 = n_w2 * 2u;
     const size_t s_b2 = static_cast<size_t>(out_dim) * 4u;
+    const size_t s_g  = has_gamma ? (static_cast<size_t>(out_dim) * 4u) : 0u;
     size_t o = 0;
     const size_t o_w1 = o; o += s_w1;
     const size_t o_b1 = o; o += s_b1;
     const size_t o_w2 = o; o += s_w2;
     const size_t o_b2 = o; o += s_b2;
+    const size_t o_g  = o; o += s_g;
 
+    const char* norm_str = has_gamma ? "learned_gamma_rms_norm" : "weightless_rms_norm";
     std::ostringstream hdr;
-    hdr << "{\"__metadata__\":{\"format\":\"biweave_v0.2.0\",\"target\":\"muse_glimmer_1.5\"},"
+    hdr << "{\"__metadata__\":{\"format\":\"biweave_v0.2.0\",\"biweave_format\":\"vision_proj_v1\","
+        << "\"target\":\"" << target_tag << "\",\"norm_mode\":\"" << norm_str << "\"},"
         << "\"vision_proj.fc1.weight\":{\"dtype\":\"BF16\",\"shape\":[" << out_dim << "," << in_dim << "],\"data_offsets\":[" << o_w1 << "," << (o_w1 + s_w1) << "]},"
         << "\"vision_proj.fc1.bias\":{\"dtype\":\"F32\",\"shape\":[" << out_dim << "],\"data_offsets\":[" << o_b1 << "," << (o_b1 + s_b1) << "]},"
         << "\"vision_proj.fc2.weight\":{\"dtype\":\"BF16\",\"shape\":[" << out_dim << "," << out_dim << "],\"data_offsets\":[" << o_w2 << "," << (o_w2 + s_w2) << "]},"
-        << "\"vision_proj.fc2.bias\":{\"dtype\":\"F32\",\"shape\":[" << out_dim << "],\"data_offsets\":[" << o_b2 << "," << (o_b2 + s_b2) << "]}}";
+        << "\"vision_proj.fc2.bias\":{\"dtype\":\"F32\",\"shape\":[" << out_dim << "],\"data_offsets\":[" << o_b2 << "," << (o_b2 + s_b2) << "]}";
+    if (has_gamma) {
+      hdr << ",\"vision_proj.norm.gamma\":{\"dtype\":\"F32\",\"shape\":[" << out_dim << "],\"data_offsets\":[" << o_g << "," << (o_g + s_g) << "]}";
+    }
+    hdr << "}";
     std::string hstr = hdr.str();
     while ((hstr.size() % 8u) != 0u) hstr.push_back(' ');
     const uint64_t hlen = static_cast<uint64_t>(hstr.size());
@@ -1203,14 +1228,20 @@ struct GpuVisionProjector {
     f.write(reinterpret_cast<const char*>(hb1.data()), static_cast<std::streamsize>(s_b1));
     f.write(reinterpret_cast<const char*>(bw2.data()), static_cast<std::streamsize>(s_w2));
     f.write(reinterpret_cast<const char*>(hb2.data()), static_cast<std::streamsize>(s_b2));
+    if (has_gamma) {
+      f.write(reinterpret_cast<const char*>(hgamma.data()), static_cast<std::streamsize>(s_g));
+    }
     return f.good();
   }
 
   ~GpuVisionProjector() {
     cudaFree(w1); cudaFree(b1); cudaFree(w2); cudaFree(b2);
+    if (gamma) cudaFree(gamma);
     cudaFree(gw1); cudaFree(gb1); cudaFree(gw2); cudaFree(gb2);
+    if (ggamma) cudaFree(ggamma);
     cudaFree(mw1); cudaFree(vw1); cudaFree(mb1); cudaFree(vb1);
     cudaFree(mw2); cudaFree(vw2); cudaFree(mb2); cudaFree(vb2);
+    if (mgamma) cudaFree(mgamma); if (vgamma) cudaFree(vgamma);
     cudaFree(d_norm_part);
   }
 };
@@ -1221,7 +1252,12 @@ struct GpuVisionProjector {
 
 int main(int argc, char** argv) {
   std::string qwen_path, muse_path, images_dir, out_proj, features_cache;
+  std::string target_tag = "muse_glimmer_1.5";
   bool verify_parity = false;
+  int32_t hidden_size = 6656;
+  BiweaveAdapterNormMode norm_mode = BiweaveAdapterNormMode::WeightlessRmsNorm;
+  float rms_eps = 1e-5f;
+  float gamma_init = 1.0f;
   int32_t max_merged = 144;
   int32_t max_images = 0;
   int32_t epochs = 12;
@@ -1230,6 +1266,7 @@ int main(int argc, char** argv) {
   float wd_fc1 = 1e-2f;
   float wd_fc2 = 2e-2f;
 
+  bool set_hidden = false, set_norm = false, set_eps = false, set_gamma = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if (a == "--verify-parity") verify_parity = true;
@@ -1238,6 +1275,42 @@ int main(int argc, char** argv) {
     else if (a == "--images-dir" && i + 1 < argc) images_dir = argv[++i];
     else if (a == "--out" && i + 1 < argc) out_proj = argv[++i];
     else if (a == "--features-cache" && i + 1 < argc) features_cache = argv[++i];
+    else if (a == "--hidden-size" && i + 1 < argc) { hidden_size = std::atoi(argv[++i]); set_hidden = true; }
+    else if (a == "--rms-eps" && i + 1 < argc) { rms_eps = std::atof(argv[++i]); set_eps = true; }
+    else if (a == "--gamma-init" && i + 1 < argc) { gamma_init = std::atof(argv[++i]); set_gamma = true; }
+    else if (a == "--norm" && i + 1 < argc) {
+      std::string nm = argv[++i];
+      set_norm = true;
+      norm_mode = (nm == "learned-gamma" || nm == "learned_gamma")
+                      ? BiweaveAdapterNormMode::LearnedGammaRmsNorm
+                      : BiweaveAdapterNormMode::WeightlessRmsNorm;
+    }
+    else if (a == "--target" && i + 1 < argc) {
+      std::string tg = argv[++i];
+      std::string tl = tg;
+      std::transform(tl.begin(), tl.end(), tl.begin(), ::tolower);
+      if (tl == "dory2" || tl == "dory" || tl == "tetractys" || tl == "tetractys-v4") {
+        target_tag = "dory2";
+        if (!set_hidden) hidden_size = 3072;
+        if (!set_norm) norm_mode = BiweaveAdapterNormMode::LearnedGammaRmsNorm;
+        if (!set_eps) rms_eps = 1e-5f;
+        if (!set_gamma) gamma_init = 0.020f;  // measured Dory2.0-4B embed_tokens RMS
+      } else if (tl == "oss120b" || tl == "oss" || tl == "hearth") {
+        target_tag = "oss120b";
+        if (!set_hidden) hidden_size = 2880;
+        if (!set_norm) norm_mode = BiweaveAdapterNormMode::LearnedGammaRmsNorm;
+        if (!set_eps) rms_eps = 1e-5f;
+        if (!set_gamma) gamma_init = 0.08f;
+      } else if (tl == "muse" || tl == "muse-glimmer" || tl == "muse_glimmer_1.5" || tl == "glimmer") {
+        target_tag = "muse_glimmer_1.5";
+        if (!set_hidden) hidden_size = 6656;
+        if (!set_norm) norm_mode = BiweaveAdapterNormMode::WeightlessRmsNorm;
+        if (!set_eps) rms_eps = 1e-5f;
+        if (!set_gamma) gamma_init = 1.0f;
+      } else {
+        target_tag = tg;
+      }
+    }
     else if (a == "--max-merged" && i + 1 < argc) max_merged = std::atoi(argv[++i]);
     else if (a == "--max-images" && i + 1 < argc) max_images = std::atoi(argv[++i]);
     else if (a == "--epochs" && i + 1 < argc) epochs = std::atoi(argv[++i]);
@@ -1246,6 +1319,16 @@ int main(int argc, char** argv) {
     else if (a == "--wd-fc1" && i + 1 < argc) wd_fc1 = std::atof(argv[++i]);
     else if (a == "--wd-fc2" && i + 1 < argc) wd_fc2 = std::atof(argv[++i]);
   }
+  if (!muse_path.empty() && hidden_size != 6656) {
+    std::cerr << "[WARN] --target " << target_tag << " preset selects hidden_size=" << hidden_size
+              << ", but Muse Teacher emits 6656-dim targets; Stage-0 with --muse-teacher requires H=6656 "
+              << "(use Stage-1A frozen-LLM E2E or a matched " << hidden_size << "-dim teacher for --target "
+              << target_tag << ").\n";
+    return 2;
+  }
+  std::cout << "[CONFIG] target=" << target_tag << " hidden_size=" << hidden_size
+            << " norm=" << (norm_mode == BiweaveAdapterNormMode::WeightlessRmsNorm ? "weightless" : "learned-gamma")
+            << " rms_eps=" << rms_eps << " gamma_init=" << gamma_init << "\n";
 
   if (qwen_path.empty() || muse_path.empty()) {
     std::cerr << "Usage: biweave_stage0_cuda --qwen-trunk <path> --muse-teacher <path> [--verify-parity | --images-dir <dir> --out <proj.safetensors>]\n";
@@ -1493,7 +1576,7 @@ int main(int argc, char** argv) {
 
   // Train VisionProjector on GPU!
   GpuVisionProjector proj;
-  proj.init(4608, 6656, 42);
+  proj.init(4608, 6656, 42, norm_mode, gamma_init, rms_eps);
 
   const int32_t B = batch_tokens;
   float *d_bx = nullptr, *d_bt = nullptr, *d_pre1 = nullptr, *d_mid = nullptr, *d_pre2 = nullptr,
@@ -1615,7 +1698,7 @@ int main(int argc, char** argv) {
       best_val_cos = vc;
       best_ep = ep + 1;
       if (!out_proj.empty()) {
-        if (!proj.save_safetensors(out_proj)) {
+        if (!proj.save_safetensors(out_proj, target_tag)) {
           std::cerr << "Failed to write " << out_proj << "\n";
           return 1;
         }
