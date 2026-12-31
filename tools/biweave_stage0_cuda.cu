@@ -1400,7 +1400,10 @@ int main(int argc, char** argv) {
       imgs.resize(static_cast<size_t>(max_images));
     }
     std::cout << "[EXTRACT] Extracting matched-grid (Student 4608, Teacher 6656) tokens from "
-              << imgs.size() << " images (max_merged=" << max_merged << ")...\n";
+              << imgs.size() << " images (max_merged=" << max_merged << ")..." << std::endl;
+    all_s_bf16.reserve(imgs.size() * static_cast<size_t>(max_merged) * 4608u);
+    all_t_bf16.reserve(imgs.size() * static_cast<size_t>(max_merged) * 6656u);
+    img_tok_counts.reserve(imgs.size());
 
     float *d_s_tmp = nullptr, *d_t_tmp = nullptr;
     uint16_t *d_s_bf16 = nullptr, *d_t_bf16 = nullptr;
