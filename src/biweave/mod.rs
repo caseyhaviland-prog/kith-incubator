@@ -14,6 +14,7 @@
 //!   cosine feature distillation + Stage-1A frozen-`GlimmerBody` Layer-0 `dh0` E2E backprop.
 
 pub mod audio_trunk;
+pub mod cli;
 pub mod config;
 pub mod distill;
 pub mod e2e;
