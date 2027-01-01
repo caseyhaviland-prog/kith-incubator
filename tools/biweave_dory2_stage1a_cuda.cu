@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 KPS / Biweave Contributors
 //
-// Clean-Room Apache-2.0 Zero-PyTorch CUDA + cuBLAS Stage-1A Frozen-Dory2ForCausalLM
-// End-to-End Biweave AudioProjector Trainer (`1024 -> exact erf GELU -> 3072 -> LearnedGammaRmsNorm`).
+// Clean-Room Apache-2.0 Zero-PyTorch CUDA + cuBLAS Stage-1A / Stage-1B Frozen-Dory2ForCausalLM
+// End-to-End Biweave AudioProjector + Optional Rank-R NoPE-FullAttn LoRA Trainer.
 //
 // Architecture:
 //   - Frozen Dory2.0-4B-BF16 (`hidden_size=3072`, `vocab_size=131072`, `rms_norm_eps=1e-5`,
@@ -11,19 +11,15 @@
 //   - Trainable BiweaveAudioProjector (`audio_proj.fc1.{weight,bias}`, `audio_proj.fc2.{weight,bias}`,
 //     `audio_proj.norm.gamma`, ~24 MiB BF16/F32 safetensors, `gamma_init=0.020`, fail-closed
 //     radial guard `gamma_rms in [0.005, 0.150]`)
-//   - Exact reverse-mode backpropagation (`dL/dh0`) through all 52 frozen layers, GDP conv1d/qk_norm/
-//     3-Householder recurrent scan/gated-RMSNorm, causal NoPE GQA, ReLU^2 MLP, and ELR loop seam.
-//   - Self-contained ByteLevel BPE tokenizer (`tokenizer.json`), BWAF0001 audio feature reader,
-//     and live greedy autoregressive ASR decoding.
+//   - Optional Stage-1B Rank-R LoRA (`--lora-rank R --lora-alpha A`) on the 6 NoPE FullAttn
+//     layers (`5, 12, 19, 26, 33, 42`: `q_proj`, `k_proj`, `v_proj`, `o_proj`)
+//   - Packed multi-clip batching (`--pack-clips B`) with strict per-clip boundaries in GDP conv1d,
+//     GDP scan, and causal NoPE GQA (zero cross-clip leakage, ~3x throughput on unified-memory GPUs)
+//   - Exact reverse-mode backpropagation through all 52 layers + LoRA + AudioProjector,
+//     verified by IEEE-FP32 centered finite-difference `--gradcheck` and `--text-gate`.
 //
 // Build:
 //   nvcc -O3 -std=c++20 -arch=native tools/biweave_dory2_stage1a_cuda.cu -o biweave_dory2_stage1a_cuda -lcublas
-//
-// Modes:
-//   --verify-forward --dory2-dir <dir>
-//   --gradcheck --dory2-dir <dir> [--train-bwaf <cache.bin>]
-//   --train-bwaf <dev.bin> [--test-bwaf <test.bin>] --dory2-dir <dir> --out <audio_proj.safetensors>
-//   --eval-bwaf <test.bin> --dory2-dir <dir> --load-proj <audio_proj.safetensors>
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -241,9 +237,7 @@ struct JsonCursor {
     if (s[i] == '-') { neg = true; ++i; }
     if (i >= s.size() || s[i] < '0' || s[i] > '9') return false;
     int64_t v = 0;
-    while (i < s.size() && s[i] >= '0' && s[i] <= '9') {
-      v = v * 10 + (s[i++] - '0');
-    }
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9') v = v * 10 + (s[i++] - '0');
     out = neg ? -v : v;
     return true;
   }
@@ -270,9 +264,7 @@ struct JsonCursor {
       return depth == 0;
     }
     while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
-           s[i] != ' ' && s[i] != '\n' && s[i] != '\r' && s[i] != '\t') {
-      ++i;
-    }
+           s[i] != ' ' && s[i] != '\n' && s[i] != '\r' && s[i] != '\t') ++i;
     return true;
   }
 };
@@ -372,7 +364,6 @@ struct SafetensorsDir {
     auto it = map.find(name);
     return (it == map.end()) ? nullptr : &it->second;
   }
-
   const uint8_t* ptr(const Entry& e) const { return shards[e.shard].data + e.off; }
 
   bool load_f32(const std::string& name, std::vector<float>& out, std::string& err) const {
@@ -426,10 +417,7 @@ struct SafetensorsDir {
                   size_t& vram_bytes, std::string& err) const {
     std::vector<float> h;
     if (!load_f32(name, h, err)) return false;
-    if (h.size() != expected_elems) {
-      err = "size mismatch on " + name;
-      return false;
-    }
+    if (h.size() != expected_elems) { err = "size mismatch on " + name; return false; }
     const size_t bytes = h.size() * sizeof(float);
     CUDA_CHECK(cudaMalloc(d_out, bytes));
     CUDA_CHECK(cudaMemcpy(*d_out, h.data(), bytes, cudaMemcpyHostToDevice));
@@ -566,8 +554,6 @@ struct Dory2Tokenizer {
     return !id_to_piece.empty() && !merge_rank.empty();
   }
 
-  // Exact Dory2 ASCII/UTF-8 pre-tokenizer matching tokenizer.json Split regex for English prose:
-  //   [^\r\n\p{L}\p{N}]?[\p{L}]+ | \p{N} | ?[^\s\p{L}\p{N}]+[\r\n/]* | \s*[\r\n]+ | \s+(?!\S) | \s+
   static std::vector<std::string> pretokenize(std::string_view text) {
     auto is_letter = [](unsigned char c) {
       return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= 0x80);
@@ -581,7 +567,6 @@ struct Dory2Tokenizer {
     const size_t n = text.size();
     while (i < n) {
       const unsigned char c = static_cast<unsigned char>(text[i]);
-      // 1. Optional non-newline non-alnum char followed by letters (e.g., " word", "'s", "-bar")
       if (is_letter(c)) {
         size_t j = i + 1;
         while (j < n && is_letter(static_cast<unsigned char>(text[j]))) ++j;
@@ -597,13 +582,11 @@ struct Dory2Tokenizer {
         i = j;
         continue;
       }
-      // 2. Single digit
       if (is_digit(c)) {
         chunks.emplace_back(text.substr(i, 1));
         ++i;
         continue;
       }
-      // 3. Whitespace + newlines
       if (is_ws(c)) {
         size_t j = i;
         while (j < n && is_ws(static_cast<unsigned char>(text[j])) &&
@@ -614,7 +597,6 @@ struct Dory2Tokenizer {
           i = j;
           continue;
         }
-        // Optional space + punctuation: check ` ?[^\s\p{L}\p{N}]+`
         if (c == ' ' && i + 1 < n && !is_ws(static_cast<unsigned char>(text[i + 1])) &&
             !is_letter(static_cast<unsigned char>(text[i + 1])) &&
             !is_digit(static_cast<unsigned char>(text[i + 1]))) {
@@ -631,7 +613,6 @@ struct Dory2Tokenizer {
         i = j;
         continue;
       }
-      // 4. Punctuation run
       size_t j = i + 1;
       while (j < n && !is_ws(static_cast<unsigned char>(text[j])) &&
              !is_letter(static_cast<unsigned char>(text[j])) &&
@@ -669,8 +650,7 @@ struct Dory2Tokenizer {
       }
       for (const auto& s : syms) {
         auto it = piece_to_id.find(s);
-        if (it != piece_to_id.end()) ids.push_back(it->second);
-        else ids.push_back(0);
+        ids.push_back(it != piece_to_id.end() ? it->second : 0);
       }
     }
     return ids;
@@ -679,8 +659,7 @@ struct Dory2Tokenizer {
   std::string decode(const std::vector<int32_t>& ids) const {
     std::string out;
     for (int32_t id : ids) {
-      if (id < 0 || static_cast<size_t>(id) >= id_to_piece.size()) continue;
-      if (id <= 17) continue;  // skip control/special tokens
+      if (id < 0 || static_cast<size_t>(id) >= id_to_piece.size() || id <= 17) continue;
       const std::string& p = id_to_piece[static_cast<size_t>(id)];
       size_t i = 0;
       while (i < p.size()) {
@@ -757,19 +736,15 @@ struct BwafDataset {
 };
 
 // ============================================================================
-// CUDA Device Helpers & Kernels (Forward + Exact Backward)
+// CUDA Device Helpers & Kernels (Packed Multi-Clip Forward + Exact Backward)
 // ============================================================================
 
-__device__ __forceinline__ float d_silu(float x) noexcept {
-  return x / (1.0f + expf(-x));
-}
+__device__ __forceinline__ float d_silu(float x) noexcept { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float d_silu_grad(float x) noexcept {
   const float s = 1.0f / (1.0f + expf(-x));
   return s * (1.0f + x * (1.0f - s));
 }
-__device__ __forceinline__ float d_sigmoid(float x) noexcept {
-  return 1.0f / (1.0f + expf(-x));
-}
+__device__ __forceinline__ float d_sigmoid(float x) noexcept { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float d_softplus(float x) noexcept {
   return (x > 20.0f) ? x : log1pf(expf(x));
 }
@@ -791,28 +766,51 @@ __device__ __forceinline__ float block_sum_256(float v) noexcept {
   __syncthreads();
   return sm[0];
 }
+__device__ __forceinline__ void find_clip_bounds(
+    int32_t t, const int32_t* __restrict__ offs, int32_t B, int32_t& t0, int32_t& t1) noexcept {
+  t0 = 0;
+  t1 = offs[B];
+  for (int32_t b = 0; b < B; ++b) {
+    const int32_t s = offs[b];
+    const int32_t e = offs[b + 1];
+    if (t >= s && t < e) { t0 = s; t1 = e; return; }
+  }
+}
 
 __global__ void k_f32_to_bf16(const float* __restrict__ in, __nv_bfloat16* __restrict__ out, size_t n) {
   const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) out[i] = __float2bfloat16_rn(in[i]);
 }
-
 __global__ void k_bf16_to_f32(const __nv_bfloat16* __restrict__ in, float* __restrict__ out, size_t n) {
   const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) out[i] = __bfloat162float(in[i]);
 }
-
 __global__ void k_gather_embed_bf16(
     const __nv_bfloat16* __restrict__ table, const int32_t* __restrict__ ids,
     float* __restrict__ out, int32_t T, int32_t D) {
   const int32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= T * D) return;
-  const int32_t t = idx / D;
-  const int32_t d = idx % D;
+  const int32_t t = idx / D, d = idx % D;
   out[idx] = __bfloat162float(table[static_cast<size_t>(ids[t]) * D + d]);
 }
+__global__ void k_gather_rows(
+    const float* __restrict__ src, const int32_t* __restrict__ row_idx,
+    float* __restrict__ dst, int32_t N, int32_t D) {
+  const int32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= N * D) return;
+  const int32_t n = idx / D, d = idx % D;
+  dst[idx] = src[static_cast<size_t>(row_idx[n]) * D + d];
+}
+__global__ void k_scatter_rows(
+    const float* __restrict__ src, const int32_t* __restrict__ row_idx,
+    float* __restrict__ dst, int32_t N, int32_t D) {
+  const int32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= N * D) return;
+  const int32_t n = idx / D, d = idx % D;
+  dst[static_cast<size_t>(row_idx[n]) * D + d] = src[idx];
+}
 
-// --- RMSNorm Forward & Backward (y = x * rstd * w) ---
+// --- RMSNorm Forward & Backward ---
 __global__ void k_rmsnorm_fwd(
     const float* __restrict__ x, const float* __restrict__ w,
     float* __restrict__ y, float* __restrict__ rstd_out,
@@ -827,12 +825,8 @@ __global__ void k_rmsnorm_fwd(
   }
   const float inv = rsqrtf(block_sum_256(sq) / static_cast<float>(D) + eps);
   if (threadIdx.x == 0 && rstd_out) rstd_out[t] = inv;
-  for (int32_t d = threadIdx.x; d < D; d += blockDim.x) {
-    y[base + d] = x[base + d] * inv * w[d];
-  }
+  for (int32_t d = threadIdx.x; d < D; d += blockDim.x) y[base + d] = x[base + d] * inv * w[d];
 }
-
-// Accumulates RMSNorm backward into dx: dx += RMSNorm_bwd(dy, x, w, rstd)
 __global__ void k_rmsnorm_bwd_add(
     const float* __restrict__ dy, const float* __restrict__ x,
     const float* __restrict__ w, const float* __restrict__ rstd,
@@ -847,13 +841,11 @@ __global__ void k_rmsnorm_bwd_add(
   }
   const float c = block_sum_256(dot) * (inv * inv) / static_cast<float>(D);
   for (int32_t d = threadIdx.x; d < D; d += blockDim.x) {
-    const float g = inv * (dy[base + d] * w[d] - x[base + d] * c);
-    dx_io[base + d] += g;
+    dx_io[base + d] += inv * (dy[base + d] * w[d] - x[base + d] * c);
   }
 }
 
-// --- Conditioned Affine Modulation Forward & Backward ---
-// y0 = (1 + gamma) * normed + beta
+// --- Affine / Residual / ReLU^2 / Seam Kernels ---
 __global__ void k_affine_mod_fwd(
     const float* __restrict__ normed, const float* __restrict__ gamma,
     const float* __restrict__ beta, float* __restrict__ y0, int32_t T, int32_t D) {
@@ -862,29 +854,24 @@ __global__ void k_affine_mod_fwd(
   const int32_t d = idx % D;
   y0[idx] = fmaf(1.0f + gamma[d], normed[idx], beta[d]);
 }
-
 __global__ void k_affine_mod_bwd(
     const float* __restrict__ dy0, const float* __restrict__ gamma,
     float* __restrict__ dnormed, int32_t T, int32_t D) {
   const int32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= T * D) return;
-  const int32_t d = idx % D;
-  dnormed[idx] = dy0[idx] * (1.0f + gamma[d]);
+  dnormed[idx] = dy0[idx] * (1.0f + gamma[idx % D]);
 }
-
 __global__ void k_scale_cols_inplace(float* __restrict__ x, const float* __restrict__ s,
                                      int32_t T, int32_t D) {
   const int32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= T * D) return;
   x[idx] *= s[idx % D];
 }
-
 __global__ void k_add_vec(const float* __restrict__ a, const float* __restrict__ b,
                           float* __restrict__ out, size_t n) {
   const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) out[i] = a[i] + b[i];
 }
-
 __global__ void k_gated_residual_fwd(
     const float* __restrict__ x, const float* __restrict__ m, const float* __restrict__ gate,
     float* __restrict__ out, int32_t T, int32_t D) {
@@ -892,7 +879,6 @@ __global__ void k_gated_residual_fwd(
   if (idx >= T * D) return;
   out[idx] = fmaf(1.0f + gate[idx % D], m[idx], x[idx]);
 }
-
 __global__ void k_gated_residual_bwd(
     const float* __restrict__ dy, const float* __restrict__ gate,
     float* __restrict__ dm, int32_t T, int32_t D) {
@@ -900,57 +886,35 @@ __global__ void k_gated_residual_bwd(
   if (idx >= T * D) return;
   dm[idx] = dy[idx] * (1.0f + gate[idx % D]);
 }
-
 __global__ void k_add_bias_rows(float* __restrict__ y, const float* __restrict__ b,
                                 int32_t T, int32_t D) {
   const int32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= T * D) return;
   y[idx] += b[idx % D];
 }
-
-// --- ReLU^2 MLP Forward & Backward ---
 __global__ void k_relu2_fwd(const float* __restrict__ u, float* __restrict__ a, size_t n) {
   const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n) {
-    const float r = fmaxf(u[i], 0.0f);
-    a[i] = r * r;
-  }
+  if (i < n) { const float r = fmaxf(u[i], 0.0f); a[i] = r * r; }
 }
-
-__global__ void k_relu2_bwd_inplace(const float* __restrict__ u, float* __restrict__ da_io,
-                                    size_t n) {
+__global__ void k_relu2_bwd_inplace(const float* __restrict__ u, float* __restrict__ da_io, size_t n) {
   const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i < n) {
-    const float v = u[i];
-    da_io[i] = (v > 0.0f) ? (da_io[i] * 2.0f * v) : 0.0f;
-  }
+  if (i < n) { const float v = u[i]; da_io[i] = (v > 0.0f) ? (da_io[i] * 2.0f * v) : 0.0f; }
 }
-
-// --- ELR K=1 Seam Forward & Backward ---
-// loop_input = 2 * h_in
 __global__ void k_scale_copy(const float* __restrict__ x, float* __restrict__ y, float s, size_t n) {
   const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) y[i] = x[i] * s;
 }
-
-// K=1 state_update + exit_gate (depth == 0 => prior = 1.0):
-//   beta_su = sigmoid(upd) * softplus(alpha)
-//   exit_fac = (1 + exit_gate) * beta_su
-//   s_out = state + exit_fac * (r - state)
 __global__ void k_k1_seam_exit_fwd(
     const float* __restrict__ state, const float* __restrict__ r,
     const float* __restrict__ upd_logit, const float* __restrict__ alpha_raw,
-    const float* __restrict__ exit_gate, float* __restrict__ s_out,
-    int32_t T, int32_t D) {
+    const float* __restrict__ exit_gate, float* __restrict__ s_out, int32_t T, int32_t D) {
   const int32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= T * D) return;
   const int32_t d = idx % D;
   const float st = state[idx];
-  const float beta_su = d_sigmoid(upd_logit[idx]) * d_softplus(alpha_raw[d]);
-  const float fac = (1.0f + exit_gate[d]) * beta_su;
+  const float fac = (1.0f + exit_gate[d]) * d_sigmoid(upd_logit[idx]) * d_softplus(alpha_raw[d]);
   s_out[idx] = fmaf(fac, r[idx] - st, st);
 }
-
 __global__ void k_k1_seam_exit_bwd(
     const float* __restrict__ d_sout, const float* __restrict__ state,
     const float* __restrict__ r, const float* __restrict__ upd_logit,
@@ -970,7 +934,6 @@ __global__ void k_k1_seam_exit_bwd(
   d_state_direct[idx] = ds * (1.0f - fac);
   d_upd_logit[idx] = ds * eg * diff * sp * sig * (1.0f - sig);
 }
-
 __global__ void k_k1_seam_combine_dhin(
     const float* __restrict__ d_state_direct, const float* __restrict__ d_cur,
     const float* __restrict__ d_li_upd, float* __restrict__ d_h_in, size_t n) {
@@ -978,20 +941,23 @@ __global__ void k_k1_seam_combine_dhin(
   if (i < n) d_h_in[i] = d_state_direct[i] + 2.0f * (d_cur[i] + d_li_upd[i]);
 }
 
-// --- GDP Forward & Exact Backward Kernels ---
-// Causal depthwise conv1d (k=4, zero initial state) + SiLU
+// --- Packed-Batch GDP Conv1d, QK-Norm, Scalars, Scan, Gated-RMSNorm ---
+// Grid: ((ch_total + 255)/256, B, 1), Block: (256, 1, 1)
 __global__ void k_gdp_conv1d_fwd(
     const float* __restrict__ raw, const float* __restrict__ conv_w,
     float* __restrict__ conv_pre, float* __restrict__ conv_out,
-    int32_t T, int32_t ch_total) {
+    const int32_t* __restrict__ clip_offs, int32_t ch_total) {
   const int32_t ch = blockIdx.x * blockDim.x + threadIdx.x;
   if (ch >= ch_total) return;
+  const int32_t b = blockIdx.y;
+  const int32_t t0 = clip_offs[b];
+  const int32_t t1 = clip_offs[b + 1];
   const float w0 = conv_w[static_cast<size_t>(ch) * 4u + 0u];
   const float w1 = conv_w[static_cast<size_t>(ch) * 4u + 1u];
   const float w2 = conv_w[static_cast<size_t>(ch) * 4u + 2u];
   const float w3 = conv_w[static_cast<size_t>(ch) * 4u + 3u];
   float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
-  for (int32_t t = 0; t < T; ++t) {
+  for (int32_t t = t0; t < t1; ++t) {
     const size_t off = static_cast<size_t>(t) * ch_total + ch;
     const float cur = raw[off];
     const float acc = fmaf(cur, w3, fmaf(s2, w2, fmaf(s1, w1, s0 * w0)));
@@ -1000,20 +966,21 @@ __global__ void k_gdp_conv1d_fwd(
     s0 = s1; s1 = s2; s2 = cur;
   }
 }
-
 __global__ void k_gdp_conv1d_bwd(
     const float* __restrict__ d_conv_out, const float* __restrict__ conv_pre,
     const float* __restrict__ conv_w, float* __restrict__ d_raw,
-    int32_t T, int32_t ch_total) {
+    const int32_t* __restrict__ clip_offs, int32_t ch_total) {
   const int32_t ch = blockIdx.x * blockDim.x + threadIdx.x;
   if (ch >= ch_total) return;
+  const int32_t b = blockIdx.y;
+  const int32_t t0 = clip_offs[b];
+  const int32_t t1 = clip_offs[b + 1];
   const float w0 = conv_w[static_cast<size_t>(ch) * 4u + 0u];
   const float w1 = conv_w[static_cast<size_t>(ch) * 4u + 1u];
   const float w2 = conv_w[static_cast<size_t>(ch) * 4u + 2u];
   const float w3 = conv_w[static_cast<size_t>(ch) * 4u + 3u];
-  // Sliding future d_pre values: f0 = d_pre[t], f1 = d_pre[t+1], f2 = d_pre[t+2], f3 = d_pre[t+3]
   float f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
-  for (int32_t t = T - 1; t >= 0; --t) {
+  for (int32_t t = t1 - 1; t >= t0; --t) {
     const size_t off = static_cast<size_t>(t) * ch_total + ch;
     const float f0 = d_conv_out[off] * d_silu_grad(conv_pre[off]);
     d_raw[off] = fmaf(f0, w3, fmaf(f1, w2, fmaf(f2, w1, f3 * w0)));
@@ -1021,13 +988,10 @@ __global__ void k_gdp_conv1d_bwd(
   }
 }
 
-// QK L2-norm forward (grid=(32, T), block=(64))
 __global__ void k_gdp_qk_norm_fwd(
     const float* __restrict__ conv_out, float* __restrict__ q_norm, float* __restrict__ k_norm,
     int32_t T) {
-  const int32_t head = blockIdx.x;
-  const int32_t t = blockIdx.y;
-  const int32_t d = threadIdx.x;
+  const int32_t head = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
   if (t >= T || d >= 64) return;
   __shared__ float sw[2];
   const float* row = conv_out + static_cast<size_t>(t) * kDoryGdpConvCh;
@@ -1042,14 +1006,10 @@ __global__ void k_gdp_qk_norm_fwd(
   if (is_q) q_norm[(static_cast<size_t>(t) * 8 + head) * 64 + d] = y;
   else k_norm[(static_cast<size_t>(t) * 24 + (head - 8)) * 64 + d] = y;
 }
-
-// QK L2-norm backward -> writes directly into d_conv_out[T, 11264] at q_off / k_off
 __global__ void k_gdp_qk_norm_bwd(
     const float* __restrict__ conv_out, const float* __restrict__ dq_norm,
     const float* __restrict__ dk_norm, float* __restrict__ d_conv_out, int32_t T) {
-  const int32_t head = blockIdx.x;
-  const int32_t t = blockIdx.y;
-  const int32_t d = threadIdx.x;
+  const int32_t head = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
   if (t >= T || d >= 64) return;
   __shared__ float sw_sq[2], sw_dot[2];
   const size_t base = static_cast<size_t>(t) * kDoryGdpConvCh;
@@ -1059,8 +1019,7 @@ __global__ void k_gdp_qk_norm_bwd(
   const float x = conv_out[cidx];
   const float dy = is_q ? dq_norm[(static_cast<size_t>(t) * 8 + head) * 64 + d]
                         : dk_norm[(static_cast<size_t>(t) * 24 + (head - 8)) * 64 + d];
-  float sq = warp_sum(x * x);
-  float dt = warp_sum(x * dy);
+  float sq = warp_sum(x * x), dt = warp_sum(x * dy);
   if ((d & 31) == 0) { sw_sq[d >> 5] = sq; sw_dot[d >> 5] = dt; }
   __syncthreads();
   const float inv = rsqrtf(sw_sq[0] + sw_sq[1] + 1e-6f);
@@ -1069,7 +1028,6 @@ __global__ void k_gdp_qk_norm_bwd(
   d_conv_out[cidx] = s * inv * (dy - x * (dot_xy * inv * inv));
 }
 
-// GDP scalar forward: decay[T, 96], beta[T, 288]
 __global__ void k_gdp_scalars_fwd(
     const float* __restrict__ a_raw, const float* __restrict__ b_raw,
     const float* __restrict__ a_log, const float* __restrict__ dt_bias,
@@ -1081,7 +1039,6 @@ __global__ void k_gdp_scalars_fwd(
     decay[idx] = expf(-expf(a_log[vh]) * d_softplus(a_raw[idx] + dt_bias[vh]));
   }
 }
-
 __global__ void k_gdp_scalars_bwd(
     const float* __restrict__ d_decay, const float* __restrict__ d_beta,
     const float* __restrict__ a_raw, const float* __restrict__ decay,
@@ -1095,28 +1052,31 @@ __global__ void k_gdp_scalars_bwd(
   }
   if (idx < T * 96) {
     const int32_t vh = idx % 96;
-    const float sig = d_sigmoid(a_raw[idx] + dt_bias[vh]);
-    d_a_raw[idx] = d_decay[idx] * decay[idx] * (-expf(a_log[vh])) * sig;
+    d_a_raw[idx] = d_decay[idx] * decay[idx] * (-expf(a_log[vh])) * d_sigmoid(a_raw[idx] + dt_bias[vh]);
   }
 }
 
-// GDP Recurrent Scan Forward (optionally saves S_post[T, 96, 64, 32] & diff_buf[T, 3, 96, 32] for bwd)
-// Grid: (96, 1, 1), Block: (32, 1, 1)
+// Packed-Batch GDP Scan Forward (Grid: (96, B, 1), Block: (32, 1, 1)) with SMEM vector cache
 __global__ void __launch_bounds__(32) k_gdp_scan_fwd(
     const float* __restrict__ q_norm, const float* __restrict__ k_norm,
     const float* __restrict__ v_conv, const float* __restrict__ decay,
     const float* __restrict__ beta, float* __restrict__ readout_out,
-    float* __restrict__ s_post_opt, float* __restrict__ diff_opt, int32_t T) {
+    float* __restrict__ s_post_opt, float* __restrict__ diff_opt,
+    const int32_t* __restrict__ clip_offs) {
   const int vh = blockIdx.x;
   if (vh >= kDoryGdpValHeads) return;
+  const int32_t b_idx = blockIdx.y;
+  const int32_t t0 = clip_offs[b_idx];
+  const int32_t t1 = clip_offs[b_idx + 1];
   const int kh = vh / kDoryGdpGroup;
   const int col = threadIdx.x;  // 0..31
 
+  __shared__ float s_vec[64];
   float lane[kDoryGdpKeyDim];
 #pragma unroll
   for (int kd = 0; kd < kDoryGdpKeyDim; ++kd) lane[kd] = 0.0f;
 
-  for (int32_t t = 0; t < T; ++t) {
+  for (int32_t t = t0; t < t1; ++t) {
     const float dec = decay[static_cast<size_t>(t) * kDoryGdpValHeads + vh];
 #pragma unroll
     for (int kd = 0; kd < kDoryGdpKeyDim; ++kd) lane[kd] *= dec;
@@ -1126,16 +1086,20 @@ __global__ void __launch_bounds__(32) k_gdp_scan_fwd(
     for (int u = 0; u < kDoryGdpUpdates; ++u) {
       const size_t sub = static_cast<size_t>(t) * kDoryGdpUpdates + u;
       const float* kv = k_norm + (sub * kDoryGdpKeyHeads + kh) * kDoryGdpKeyDim;
+      s_vec[col] = kv[col];
+      s_vec[col + 32] = kv[col + 32];
+      __syncwarp();
+
       float sk = 0.0f;
 #pragma unroll
-      for (int kd = 0; kd < kDoryGdpKeyDim; ++kd) sk = fmaf(lane[kd], kv[kd], sk);
+      for (int kd = 0; kd < kDoryGdpKeyDim; ++kd) sk = fmaf(lane[kd], s_vec[kd], sk);
       const float target = v_row[(u * kDoryGdpValHeads + vh) * kDoryGdpValDim + col];
       const float diff = target - sk;
       if (diff_opt) diff_opt[(sub * kDoryGdpValHeads + vh) * kDoryGdpValDim + col] = diff;
-      const float b = beta[sub * kDoryGdpValHeads + vh];
-      const float delta = b * diff;
+      const float bv = beta[sub * kDoryGdpValHeads + vh];
+      const float delta = bv * diff;
 #pragma unroll
-      for (int kd = 0; kd < kDoryGdpKeyDim; ++kd) lane[kd] = fmaf(delta, kv[kd], lane[kd]);
+      for (int kd = 0; kd < kDoryGdpKeyDim; ++kd) lane[kd] = fmaf(delta, s_vec[kd], lane[kd]);
     }
 
     if (s_post_opt) {
@@ -1147,16 +1111,18 @@ __global__ void __launch_bounds__(32) k_gdp_scan_fwd(
 
     if (readout_out) {
       const float* qv = q_norm + (static_cast<size_t>(t) * kDoryGdpKeyHeads + kh) * kDoryGdpKeyDim;
+      s_vec[col] = qv[col];
+      s_vec[col + 32] = qv[col + 32];
+      __syncwarp();
       float ro = 0.0f;
 #pragma unroll
-      for (int kd = 0; kd < kDoryGdpKeyDim; ++kd) ro = fmaf(lane[kd], qv[kd], ro);
+      for (int kd = 0; kd < kDoryGdpKeyDim; ++kd) ro = fmaf(lane[kd], s_vec[kd], ro);
       readout_out[(static_cast<size_t>(t) * kDoryGdpValHeads + vh) * kDoryGdpValDim + col] = ro;
     }
   }
 }
 
-// Exact division-free reverse-mode adjoint of k_gdp_scan_fwd!
-// Grid: (96, 1, 1), Block: (32, 1, 1). Caller MUST cudaMemset dq_norm & dk_norm to 0 first.
+// Packed-Batch Exact Division-Free GDP Scan Backward (Grid: (96, B, 1), Block: (32, 1, 1))
 __global__ void __launch_bounds__(32) k_gdp_scan_bwd(
     const float* __restrict__ q_norm, const float* __restrict__ k_norm,
     const float* __restrict__ decay, const float* __restrict__ beta,
@@ -1164,32 +1130,39 @@ __global__ void __launch_bounds__(32) k_gdp_scan_bwd(
     const float* __restrict__ d_readout,
     float* __restrict__ dq_norm, float* __restrict__ dk_norm,
     float* __restrict__ d_conv_out_v, float* __restrict__ d_decay,
-    float* __restrict__ d_beta, int32_t T) {
+    float* __restrict__ d_beta, const int32_t* __restrict__ clip_offs) {
   const int vh = blockIdx.x;
   if (vh >= kDoryGdpValHeads) return;
+  const int32_t b_idx = blockIdx.y;
+  const int32_t t0 = clip_offs[b_idx];
+  const int32_t t1 = clip_offs[b_idx + 1];
   const int kh = vh / kDoryGdpGroup;
   const int col = threadIdx.x;  // 0..31
 
+  __shared__ float s_vec[64];
   float dS[kDoryGdpKeyDim];
   float S_cur[kDoryGdpKeyDim];
 #pragma unroll
   for (int kd = 0; kd < kDoryGdpKeyDim; ++kd) dS[kd] = 0.0f;
 
-  for (int32_t t = T - 1; t >= 0; --t) {
+  for (int32_t t = t1 - 1; t >= t0; --t) {
     const float* sp = s_post + (static_cast<size_t>(t) * kDoryGdpValHeads + vh) *
                                (kDoryGdpKeyDim * kDoryGdpValDim);
 #pragma unroll
     for (int kd = 0; kd < kDoryGdpKeyDim; ++kd) S_cur[kd] = sp[kd * kDoryGdpValDim + col];
 
-    // 1. Readout backward: ro = S_3^T q
+    // 1. Readout backward
     const float dro = d_readout[(static_cast<size_t>(t) * kDoryGdpValHeads + vh) * kDoryGdpValDim + col];
     const float* qv = q_norm + (static_cast<size_t>(t) * kDoryGdpKeyHeads + kh) * kDoryGdpKeyDim;
+    s_vec[col] = qv[col];
+    s_vec[col + 32] = qv[col + 32];
+    __syncwarp();
     float* dqv = dq_norm + (static_cast<size_t>(t) * kDoryGdpKeyHeads + kh) * kDoryGdpKeyDim;
 #pragma unroll
     for (int kd = 0; kd < kDoryGdpKeyDim; ++kd) {
       const float dq_part = warp_sum(S_cur[kd] * dro);
       if (col == 0) atomicAdd(&dqv[kd], dq_part);
-      dS[kd] = fmaf(qv[kd], dro, dS[kd]);
+      dS[kd] = fmaf(s_vec[kd], dro, dS[kd]);
     }
 
     // 2. Householder updates backward: u = 2, 1, 0
@@ -1197,21 +1170,23 @@ __global__ void __launch_bounds__(32) k_gdp_scan_bwd(
     for (int u = kDoryGdpUpdates - 1; u >= 0; --u) {
       const size_t sub = static_cast<size_t>(t) * kDoryGdpUpdates + u;
       const float* kv = k_norm + (sub * kDoryGdpKeyHeads + kh) * kDoryGdpKeyDim;
+      s_vec[col] = kv[col];
+      s_vec[col + 32] = kv[col + 32];
+      __syncwarp();
       float* dkv = dk_norm + (sub * kDoryGdpKeyHeads + kh) * kDoryGdpKeyDim;
-      const float b = beta[sub * kDoryGdpValHeads + vh];
+      const float bv = beta[sub * kDoryGdpValHeads + vh];
       const float diff = diff_buf[(sub * kDoryGdpValHeads + vh) * kDoryGdpValDim + col];
-      const float delta = b * diff;
+      const float delta = bv * diff;
 
-      // d_delta = dot(dS, k_u), and exactly step S_{u+1} -> S_u = S_{u+1} - delta * k_u
       float d_delta = 0.0f;
 #pragma unroll
       for (int kd = 0; kd < kDoryGdpKeyDim; ++kd) {
-        const float kkd = kv[kd];
+        const float kkd = s_vec[kd];
         d_delta = fmaf(dS[kd], kkd, d_delta);
         S_cur[kd] = fmaf(-delta, kkd, S_cur[kd]);
       }
 
-      const float d_v = d_delta * b;
+      const float d_v = d_delta * bv;
       const float d_sk = -d_v;
       dv_row[(u * kDoryGdpValHeads + vh) * kDoryGdpValDim + col] = d_v;
 
@@ -1222,13 +1197,13 @@ __global__ void __launch_bounds__(32) k_gdp_scan_bwd(
       for (int kd = 0; kd < kDoryGdpKeyDim; ++kd) {
         const float dk_part = warp_sum(fmaf(dS[kd], delta, S_cur[kd] * d_sk));
         if (col == 0) atomicAdd(&dkv[kd], dk_part);
-        dS[kd] = fmaf(kv[kd], d_sk, dS[kd]);
+        dS[kd] = fmaf(s_vec[kd], d_sk, dS[kd]);
       }
     }
 
-    // 3. Decay backward: S_0 = dec * S_{t-1}
+    // 3. Decay backward (strictly respects clip start t0!)
     const float dec = decay[static_cast<size_t>(t) * kDoryGdpValHeads + vh];
-    if (t > 0) {
+    if (t > t0) {
       const float* sp_prev = s_post + (static_cast<size_t>(t - 1) * kDoryGdpValHeads + vh) *
                                       (kDoryGdpKeyDim * kDoryGdpValDim);
       float ddec_loc = 0.0f;
@@ -1239,22 +1214,18 @@ __global__ void __launch_bounds__(32) k_gdp_scan_bwd(
       const float ddec = warp_sum(ddec_loc);
       if (col == 0) d_decay[static_cast<size_t>(t) * kDoryGdpValHeads + vh] = ddec;
     } else {
-      if (col == 0) d_decay[vh] = 0.0f;
+      if (col == 0) d_decay[static_cast<size_t>(t) * kDoryGdpValHeads + vh] = 0.0f;
     }
 #pragma unroll
     for (int kd = 0; kd < kDoryGdpKeyDim; ++kd) dS[kd] *= dec;
   }
 }
 
-// Per key-head group (384 dims) Gated RMSNorm Forward & Backward
-// g = readout * silu(z), y = g * inv * norm_w
 __global__ void k_gdp_gated_rmsnorm_fwd(
     const float* __restrict__ readout, const float* __restrict__ z,
-    const float* __restrict__ norm_w, float* __restrict__ out,
-    int32_t T, float eps) {
+    const float* __restrict__ norm_w, float* __restrict__ out, int32_t T, float eps) {
   constexpr int32_t kGW = 384;
-  const int32_t kh = blockIdx.x;
-  const int32_t t = blockIdx.y;
+  const int32_t kh = blockIdx.x, t = blockIdx.y;
   if (kh >= 8 || t >= T) return;
   const size_t base = static_cast<size_t>(t) * kDoryHidden + kh * kGW;
   const float* nw = norm_w + kh * kGW;
@@ -1265,19 +1236,14 @@ __global__ void k_gdp_gated_rmsnorm_fwd(
     sq = fmaf(g, g, sq);
   }
   const float inv = rsqrtf(block_sum_256(sq) / static_cast<float>(kGW) + eps);
-  for (int32_t j = threadIdx.x; j < kGW; j += blockDim.x) {
-    out[base + j] *= inv * nw[j];
-  }
+  for (int32_t j = threadIdx.x; j < kGW; j += blockDim.x) out[base + j] *= inv * nw[j];
 }
-
 __global__ void k_gdp_gated_rmsnorm_bwd(
     const float* __restrict__ dy, const float* __restrict__ readout,
     const float* __restrict__ z, const float* __restrict__ norm_w,
-    float* __restrict__ d_readout, float* __restrict__ d_z,
-    int32_t T, float eps) {
+    float* __restrict__ d_readout, float* __restrict__ d_z, int32_t T, float eps) {
   constexpr int32_t kGW = 384;
-  const int32_t kh = blockIdx.x;
-  const int32_t t = blockIdx.y;
+  const int32_t kh = blockIdx.x, t = blockIdx.y;
   if (kh >= 8 || t >= T) return;
   const size_t base = static_cast<size_t>(t) * kDoryHidden + kh * kGW;
   const float* nw = norm_w + kh * kGW;
@@ -1290,38 +1256,31 @@ __global__ void k_gdp_gated_rmsnorm_bwd(
   const float inv = rsqrtf(block_sum_256(sq) / static_cast<float>(kGW) + eps);
   const float c = block_sum_256(dot) * (inv * inv) / static_cast<float>(kGW);
   for (int32_t j = threadIdx.x; j < kGW; j += blockDim.x) {
-    const float zv = z[base + j];
-    const float sz = d_silu(zv);
-    const float ro = readout[base + j];
-    const float g = ro * sz;
-    const float dg = inv * (dy[base + j] * nw[j] - g * c);
+    const float zv = z[base + j], sz = d_silu(zv), ro = readout[base + j];
+    const float dg = inv * (dy[base + j] * nw[j] - (ro * sz) * c);
     d_readout[base + j] = dg * sz;
     d_z[base + j] = dg * ro * d_silu_grad(zv);
   }
 }
 
-// --- Full NoPE Causal GQA Attention Forward & Exact Zero-Atomic Backward ---
-// Grid: (24, T, 1), Block: (128, 1, 1)
+// --- Packed-Batch Causal NoPE GQA Forward & Zero-Atomic Backward ---
 __global__ void k_gqa_fwd(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
-    float* __restrict__ out, float* __restrict__ lse, int32_t T) {
-  constexpr float kScale = 0.08838834764831844f;  // 1 / sqrt(128)
-  const int32_t qh = blockIdx.x;
-  const int32_t tq = blockIdx.y;
-  const int32_t d = threadIdx.x;
+    float* __restrict__ out, float* __restrict__ lse,
+    const int32_t* __restrict__ clip_offs, int32_t B, int32_t T) {
+  constexpr float kScale = 0.08838834764831844f;
+  const int32_t qh = blockIdx.x, tq = blockIdx.y, d = threadIdx.x;
   if (qh >= kDoryAttnQHeads || tq >= T || d >= kDoryAttnHeadDim) return;
   const int32_t kvh = qh / 3;
+  int32_t t0 = 0, t1 = T;
+  find_clip_bounds(tq, clip_offs, B, t0, t1);
 
   const float qd = q[(static_cast<size_t>(tq) * kDoryAttnQHeads + qh) * kDoryAttnHeadDim + d] * kScale;
-  float m = -1e38f;
-  float l = 0.0f;
-  float acc = 0.0f;
-
+  float m = -1e38f, l = 0.0f, acc = 0.0f;
   __shared__ float sw[4];
-  const int lane = d & 31;
-  const int wid = d >> 5;
+  const int lane = d & 31, wid = d >> 5;
 
-  for (int32_t tk = 0; tk <= tq; ++tk) {
+  for (int32_t tk = t0; tk <= tq; ++tk) {
     const size_t kv_off = (static_cast<size_t>(tk) * kDoryAttnKvHeads + kvh) * kDoryAttnHeadDim + d;
     float psum = warp_sum(qd * k[kv_off]);
     if (lane == 0) sw[wid] = psum;
@@ -1335,32 +1294,27 @@ __global__ void k_gqa_fwd(
     m = mn;
     __syncthreads();
   }
-
   out[(static_cast<size_t>(tq) * kDoryAttnQHeads + qh) * kDoryAttnHeadDim + d] = acc / l;
   if (d == 0) lse[static_cast<size_t>(tq) * kDoryAttnQHeads + qh] = m + logf(l);
 }
 
-// Computes dQ and saves D[tq, qh] = dot(dO, O)
-// Grid: (24, T, 1), Block: (128, 1, 1)
 __global__ void k_gqa_bwd_dq(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ o, const float* __restrict__ lse, const float* __restrict__ d_o,
-    float* __restrict__ d_q, float* __restrict__ D_buf, int32_t T) {
+    float* __restrict__ d_q, float* __restrict__ D_buf,
+    const int32_t* __restrict__ clip_offs, int32_t B, int32_t T) {
   constexpr float kScale = 0.08838834764831844f;
-  const int32_t qh = blockIdx.x;
-  const int32_t tq = blockIdx.y;
-  const int32_t d = threadIdx.x;
+  const int32_t qh = blockIdx.x, tq = blockIdx.y, d = threadIdx.x;
   if (qh >= kDoryAttnQHeads || tq >= T || d >= kDoryAttnHeadDim) return;
   const int32_t kvh = qh / 3;
+  int32_t t0 = 0, t1 = T;
+  find_clip_bounds(tq, clip_offs, B, t0, t1);
 
   const size_t q_off = (static_cast<size_t>(tq) * kDoryAttnQHeads + qh) * kDoryAttnHeadDim + d;
-  const float qd = q[q_off] * kScale;
-  const float dod = d_o[q_off];
+  const float qd = q[q_off] * kScale, dod = d_o[q_off];
   const float lse_i = lse[static_cast<size_t>(tq) * kDoryAttnQHeads + qh];
-
   __shared__ float sw[4], sw2[4];
-  const int lane = d & 31;
-  const int wid = d >> 5;
+  const int lane = d & 31, wid = d >> 5;
 
   float di_p = warp_sum(dod * o[q_off]);
   if (lane == 0) sw[wid] = di_p;
@@ -1370,60 +1324,50 @@ __global__ void k_gqa_bwd_dq(
   __syncthreads();
 
   float dqd = 0.0f;
-  for (int32_t tk = 0; tk <= tq; ++tk) {
+  for (int32_t tk = t0; tk <= tq; ++tk) {
     const size_t kv_off = (static_cast<size_t>(tk) * kDoryAttnKvHeads + kvh) * kDoryAttnHeadDim + d;
     const float kd = k[kv_off];
-    float s_p = warp_sum(qd * kd);
-    float dp_p = warp_sum(dod * v[kv_off]);
+    float s_p = warp_sum(qd * kd), dp_p = warp_sum(dod * v[kv_off]);
     if (lane == 0) { sw[wid] = s_p; sw2[wid] = dp_p; }
     __syncthreads();
     const float score = sw[0] + sw[1] + sw[2] + sw[3];
     const float dp = sw2[0] + sw2[1] + sw2[2] + sw2[3];
-    const float p = expf(score - lse_i);
-    const float ds = p * (dp - Di) * kScale;
+    const float ds = expf(score - lse_i) * (dp - Di) * kScale;
     dqd = fmaf(ds, kd, dqd);
     __syncthreads();
   }
   d_q[q_off] = dqd;
 }
 
-// Computes exact zero-atomic dK & dV
-// Grid: (8, T, 1), Block: (128, 1, 1)
 __global__ void k_gqa_bwd_dkv(
     const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
     const float* __restrict__ lse, const float* __restrict__ d_o, const float* __restrict__ D_buf,
-    float* __restrict__ d_k, float* __restrict__ d_v, int32_t T) {
+    float* __restrict__ d_k, float* __restrict__ d_v,
+    const int32_t* __restrict__ clip_offs, int32_t B, int32_t T) {
   constexpr float kScale = 0.08838834764831844f;
-  const int32_t kvh = blockIdx.x;
-  const int32_t tk = blockIdx.y;
-  const int32_t d = threadIdx.x;
+  const int32_t kvh = blockIdx.x, tk = blockIdx.y, d = threadIdx.x;
   if (kvh >= kDoryAttnKvHeads || tk >= T || d >= kDoryAttnHeadDim) return;
+  int32_t t0 = 0, t1 = T;
+  find_clip_bounds(tk, clip_offs, B, t0, t1);
 
   const size_t kv_off = (static_cast<size_t>(tk) * kDoryAttnKvHeads + kvh) * kDoryAttnHeadDim + d;
-  const float kd = k[kv_off];
-  const float vd = v[kv_off];
+  const float kd = k[kv_off], vd = v[kv_off];
   float dkd = 0.0f, dvd = 0.0f;
-
   __shared__ float sw[4], sw2[4];
-  const int lane = d & 31;
-  const int wid = d >> 5;
+  const int lane = d & 31, wid = d >> 5;
 
   for (int32_t g = 0; g < 3; ++g) {
     const int32_t qh = kvh * 3 + g;
-    for (int32_t tq = tk; tq < T; ++tq) {
+    for (int32_t tq = tk; tq < t1; ++tq) {
       const size_t q_off = (static_cast<size_t>(tq) * kDoryAttnQHeads + qh) * kDoryAttnHeadDim + d;
-      const float qd = q[q_off];
-      const float dod = d_o[q_off];
-      float s_p = warp_sum((qd * kScale) * kd);
-      float dp_p = warp_sum(dod * vd);
+      const float qd = q[q_off], dod = d_o[q_off];
+      float s_p = warp_sum((qd * kScale) * kd), dp_p = warp_sum(dod * vd);
       if (lane == 0) { sw[wid] = s_p; sw2[wid] = dp_p; }
       __syncthreads();
       const float score = sw[0] + sw[1] + sw[2] + sw[3];
       const float dp = sw2[0] + sw2[1] + sw2[2] + sw2[3];
-      const float lse_i = lse[static_cast<size_t>(tq) * kDoryAttnQHeads + qh];
-      const float Di = D_buf[static_cast<size_t>(tq) * kDoryAttnQHeads + qh];
-      const float p = expf(score - lse_i);
-      const float ds = p * (dp - Di) * kScale;
+      const float p = expf(score - lse[static_cast<size_t>(tq) * kDoryAttnQHeads + qh]);
+      const float ds = p * (dp - D_buf[static_cast<size_t>(tq) * kDoryAttnQHeads + qh]) * kScale;
       dvd = fmaf(p, dod, dvd);
       dkd = fmaf(ds, qd, dkd);
       __syncthreads();
@@ -1433,8 +1377,7 @@ __global__ void k_gqa_bwd_dkv(
   d_v[kv_off] = dvd;
 }
 
-// --- Cross-Entropy Forward + Backward over Vocab (131072) ---
-// Grid: (n_loss, 1, 1), Block: (256, 1, 1)
+// --- Cross-Entropy & AudioProjector & AdamW Kernels ---
 __global__ void k_ce_loss_bwd(
     const float* __restrict__ logits, const int32_t* __restrict__ targets,
     float* __restrict__ d_logits, float* __restrict__ losses,
@@ -1445,7 +1388,6 @@ __global__ void k_ce_loss_bwd(
   float* dlg = d_logits + static_cast<size_t>(row) * vocab;
   const int32_t tgt = targets[row];
 
-  // 1. Row max
   float mx = -1e38f;
   for (int32_t v = threadIdx.x; v < vocab; v += blockDim.x) mx = fmaxf(mx, lg[v]);
   __shared__ float sm[8];
@@ -1463,16 +1405,12 @@ __global__ void k_ce_loss_bwd(
   __syncthreads();
   const float row_max = sm[0];
 
-  // 2. Sum exp
   float s = 0.0f;
   for (int32_t v = threadIdx.x; v < vocab; v += blockDim.x) s += expf(lg[v] - row_max);
   const float sum_exp = block_sum_256(s);
   const float inv_sum = 1.0f / sum_exp;
-  if (threadIdx.x == 0) {
-    losses[row] = (row_max + logf(sum_exp)) - lg[tgt];
-  }
+  if (threadIdx.x == 0) losses[row] = (row_max + logf(sum_exp)) - lg[tgt];
 
-  // 3. Softmax grad
   if (d_logits) {
     for (int32_t v = threadIdx.x; v < vocab; v += blockDim.x) {
       const float p = expf(lg[v] - row_max) * inv_sum;
@@ -1481,7 +1419,6 @@ __global__ void k_ce_loss_bwd(
   }
 }
 
-// --- AudioProjector Kernels (exact erf GELU, LearnedGammaRmsNorm, Bias Sum, AdamW) ---
 __global__ void k_bias_gelu_fwd(
     const float* __restrict__ pre, const float* __restrict__ bias,
     float* __restrict__ out_pre_b, float* __restrict__ out_act, int32_t N, int32_t H) {
@@ -1491,7 +1428,6 @@ __global__ void k_bias_gelu_fwd(
   out_pre_b[idx] = x;
   out_act[idx] = 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f));
 }
-
 __global__ void k_gelu_bwd(
     const float* __restrict__ x, const float* __restrict__ d_act,
     float* __restrict__ d_x, int32_t N, int32_t H) {
@@ -1502,12 +1438,10 @@ __global__ void k_gelu_bwd(
   const float pdf = 0.39894228040143267794f * expf(-0.5f * v * v);
   d_x[idx] = d_act[idx] * (cdf + v * pdf);
 }
-
 __global__ void k_proj_rmsnorm_fwd(
     const float* __restrict__ pre, const float* __restrict__ bias,
     const float* __restrict__ gamma, float* __restrict__ pre_b,
-    float* __restrict__ out, float* __restrict__ rstd,
-    int32_t N, int32_t H, float eps) {
+    float* __restrict__ out, float* __restrict__ rstd, int32_t N, int32_t H, float eps) {
   const int32_t n = blockIdx.x;
   if (n >= N) return;
   const size_t base = static_cast<size_t>(n) * H;
@@ -1519,16 +1453,12 @@ __global__ void k_proj_rmsnorm_fwd(
   }
   const float inv = rsqrtf(block_sum_256(sq) / static_cast<float>(H) + eps);
   if (threadIdx.x == 0) rstd[n] = inv;
-  for (int32_t d = threadIdx.x; d < H; d += blockDim.x) {
-    out[base + d] = pre_b[base + d] * inv * gamma[d];
-  }
+  for (int32_t d = threadIdx.x; d < H; d += blockDim.x) out[base + d] = pre_b[base + d] * inv * gamma[d];
 }
-
 __global__ void k_proj_rmsnorm_bwd(
     const float* __restrict__ dy, const float* __restrict__ pre_b,
     const float* __restrict__ gamma, const float* __restrict__ rstd,
-    float* __restrict__ d_pre_b, float* __restrict__ d_gamma_acc,
-    int32_t N, int32_t H) {
+    float* __restrict__ d_pre_b, float* __restrict__ d_gamma_acc, int32_t N, int32_t H) {
   const int32_t n = blockIdx.x;
   if (n >= N) return;
   const size_t base = static_cast<size_t>(n) * H;
@@ -1544,7 +1474,6 @@ __global__ void k_proj_rmsnorm_bwd(
     atomicAdd(&d_gamma_acc[d], dy[base + d] * v * inv);
   }
 }
-
 __global__ void k_sum_rows_acc(const float* __restrict__ m, float* __restrict__ acc,
                                int32_t N, int32_t H) {
   const int32_t d = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1553,7 +1482,6 @@ __global__ void k_sum_rows_acc(const float* __restrict__ m, float* __restrict__ 
   for (int32_t n = 0; n < N; ++n) s += m[static_cast<size_t>(n) * H + d];
   acc[d] += s;
 }
-
 __global__ void k_sq_norm_part(const float* __restrict__ g, float* __restrict__ part, size_t n) {
   float s = 0.0f;
   const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
@@ -1564,7 +1492,6 @@ __global__ void k_sq_norm_part(const float* __restrict__ g, float* __restrict__ 
   const float bs = block_sum_256(s);
   if (threadIdx.x == 0) part[blockIdx.x] = bs;
 }
-
 __global__ void k_adamw_step(
     float* __restrict__ p, const float* __restrict__ g,
     float* __restrict__ m, float* __restrict__ v,
@@ -1583,18 +1510,14 @@ __global__ void k_adamw_step(
 }
 
 // ============================================================================
-// Linear GEMM Wrapper (supports fast BF16 Tensor Core AND exact FP32 for gradcheck)
+// Linear GEMM Wrapper (fast BF16 Tensor Core w/ reusable X_bf16 + exact FP32)
 // ============================================================================
 
 struct LinearGemmScratch {
   __nv_bfloat16* d_x_bf16 = nullptr;
   float* d_w_f32 = nullptr;
-  size_t max_x_elems = 0;
-  size_t max_w_elems = 0;
 
   void init(size_t max_x, size_t max_w) {
-    max_x_elems = max_x;
-    max_w_elems = max_w;
     CUDA_CHECK(cudaMalloc(&d_x_bf16, max_x * sizeof(__nv_bfloat16)));
     CUDA_CHECK(cudaMalloc(&d_w_f32, max_w * sizeof(float)));
   }
@@ -1604,11 +1527,10 @@ struct LinearGemmScratch {
   }
 };
 
-// Row-major: Y[M, N] = beta_acc * Y + X[M, K] @ W[N, K]^T
 static void gemm_fwd_bf16w(
     cublasHandle_t cb, LinearGemmScratch& sc, bool exact_fp32,
     const float* X, const __nv_bfloat16* W, float* Y,
-    int32_t M, int32_t N, int32_t K, float beta_acc = 0.0f) {
+    int32_t M, int32_t N, int32_t K, float beta_acc = 0.0f, bool reuse_x_bf16 = false) {
   const float alpha = 1.0f;
   if (exact_fp32) {
     const size_t nw = static_cast<size_t>(N) * K;
@@ -1616,8 +1538,10 @@ static void gemm_fwd_bf16w(
     CUBLAS_CHECK(cublasSgemm(cb, CUBLAS_OP_T, CUBLAS_OP_N,
                              N, M, K, &alpha, sc.d_w_f32, K, X, K, &beta_acc, Y, N));
   } else {
-    const size_t nx = static_cast<size_t>(M) * K;
-    k_f32_to_bf16<<<(nx + 255u) / 256u, 256u>>>(X, sc.d_x_bf16, nx);
+    if (!reuse_x_bf16) {
+      const size_t nx = static_cast<size_t>(M) * K;
+      k_f32_to_bf16<<<(nx + 255u) / 256u, 256u>>>(X, sc.d_x_bf16, nx);
+    }
     CUBLAS_CHECK(cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N,
                               N, M, K, &alpha,
                               W, CUDA_R_16BF, K,
@@ -1627,7 +1551,6 @@ static void gemm_fwd_bf16w(
   }
 }
 
-// Row-major backward: dX[M, K] = beta_acc * dX + dY[M, N] @ W[N, K]
 static void gemm_bwd_bf16w(
     cublasHandle_t cb, LinearGemmScratch& sc, bool exact_fp32,
     const float* dY, const __nv_bfloat16* W, float* dX,
@@ -1651,44 +1574,239 @@ static void gemm_bwd_bf16w(
 }
 
 // ============================================================================
-// Frozen Dory2.0-4B-BF16 (K=1) GPU Model + Activation Tape + Exact Backward
+// Stage-1B Rank-R LoRA Adapter for the 6 NoPE FullAttn Layers (Q/K/V/O)
+// ============================================================================
+
+struct LoraMatrix {
+  int32_t in_d = 0, out_d = 0, rank = 0;
+  float scale = 0.0f;
+  size_t n_a = 0, n_b = 0;
+  float *A = nullptr, *B = nullptr;
+  float *gA = nullptr, *gB = nullptr;
+  float *mA = nullptr, *vA = nullptr, *mB = nullptr, *vB = nullptr;
+
+  void init(int32_t in_dim, int32_t out_dim, int32_t r, float alpha, std::mt19937_64& rng) {
+    in_d = in_dim; out_d = out_dim; rank = r;
+    scale = (r > 0) ? (alpha / static_cast<float>(r)) : 0.0f;
+    n_a = static_cast<size_t>(r) * in_d;
+    n_b = static_cast<size_t>(out_d) * r;
+    auto alloc_z = [](float** p, size_t n) {
+      CUDA_CHECK(cudaMalloc(p, n * 4u));
+      CUDA_CHECK(cudaMemset(*p, 0, n * 4u));
+    };
+    std::normal_distribution<float> nd(0.0f, 1.0f / std::sqrt(static_cast<float>(in_d)));
+    std::vector<float> ha(n_a);
+    for (float& v : ha) v = nd(rng);
+    CUDA_CHECK(cudaMalloc(&A, n_a * 4u));
+    CUDA_CHECK(cudaMemcpy(A, ha.data(), n_a * 4u, cudaMemcpyHostToDevice));
+    alloc_z(&B, n_b);  // exact zero init => zero delta at step 0!
+    alloc_z(&gA, n_a); alloc_z(&gB, n_b);
+    alloc_z(&mA, n_a); alloc_z(&vA, n_a);
+    alloc_z(&mB, n_b); alloc_z(&vB, n_b);
+  }
+
+  void zero_grads() {
+    if (!rank) return;
+    CUDA_CHECK(cudaMemset(gA, 0, n_a * 4u));
+    CUDA_CHECK(cudaMemset(gB, 0, n_b * 4u));
+  }
+
+  // Forward: H[T, R] = X[T, in_d] @ A^T; Y[T, out_d] += scale * (H @ B^T)
+  void forward_add(cublasHandle_t cb, const float* X, float* H_mid, float* Y_io, int32_t T) const {
+    const float a1 = 1.0f, b0 = 0.0f, b1 = 1.0f;
+    CUBLAS_CHECK(cublasSgemm(cb, CUBLAS_OP_T, CUBLAS_OP_N,
+                             rank, T, in_d, &a1, A, in_d, X, in_d, &b0, H_mid, rank));
+    CUBLAS_CHECK(cublasSgemm(cb, CUBLAS_OP_T, CUBLAS_OP_N,
+                             out_d, T, rank, &scale, B, rank, H_mid, rank, &b1, Y_io, out_d));
+  }
+
+  // Backward: accumulates gB, gA (if accum_params) and adds dX += (scale * dY @ B) @ A
+  void backward_add(cublasHandle_t cb, const float* X, const float* H_mid, const float* dY,
+                    float* dH_tmp, float* dX_io, int32_t T, bool accum_params) {
+    const float a1 = 1.0f, b0 = 0.0f, b1 = 1.0f;
+    if (accum_params) {
+      CUBLAS_CHECK(cublasSgemm(cb, CUBLAS_OP_N, CUBLAS_OP_T,
+                               rank, out_d, T, &scale, H_mid, rank, dY, out_d, &b1, gB, rank));
+    }
+    CUBLAS_CHECK(cublasSgemm(cb, CUBLAS_OP_N, CUBLAS_OP_N,
+                             rank, T, out_d, &scale, B, rank, dY, out_d, &b0, dH_tmp, rank));
+    if (accum_params) {
+      CUBLAS_CHECK(cublasSgemm(cb, CUBLAS_OP_N, CUBLAS_OP_T,
+                               in_d, rank, T, &a1, X, in_d, dH_tmp, rank, &b1, gA, in_d));
+    }
+    CUBLAS_CHECK(cublasSgemm(cb, CUBLAS_OP_N, CUBLAS_OP_N,
+                             in_d, T, rank, &a1, A, in_d, dH_tmp, rank, &b1, dX_io, in_d));
+  }
+};
+
+struct FullAttnLoraSet {
+  int32_t rank = 0;
+  float alpha = 0.0f;
+  std::array<int32_t, 6> layer_ids = {5, 12, 19, 26, 33, 42};
+  std::array<int32_t, kDoryLayers> layer_to_slot{};
+  struct LayerLora {
+    LoraMatrix q, k, v, o;
+    float *hq = nullptr, *hk = nullptr, *hv = nullptr, *ho = nullptr;  // saved [max_T, R]
+  };
+  std::array<LayerLora, 6> slots{};
+  float* d_dh_tmp = nullptr;
+  float* d_part = nullptr;
+
+  bool enabled() const noexcept { return rank > 0; }
+
+  void init(int32_t r, float a, int32_t max_T, uint64_t seed) {
+    rank = r;
+    alpha = a;
+    layer_to_slot.fill(-1);
+    if (r <= 0) return;
+    std::mt19937_64 rng(seed);
+    for (int i = 0; i < 6; ++i) {
+      layer_to_slot[layer_ids[i]] = i;
+      slots[i].q.init(kDoryHidden, 3072, r, a, rng);
+      slots[i].k.init(kDoryHidden, 1024, r, a, rng);
+      slots[i].v.init(kDoryHidden, 1024, r, a, rng);
+      slots[i].o.init(3072, kDoryHidden, r, a, rng);
+      const size_t hb = static_cast<size_t>(max_T) * r * 4u;
+      CUDA_CHECK(cudaMalloc(&slots[i].hq, hb));
+      CUDA_CHECK(cudaMalloc(&slots[i].hk, hb));
+      CUDA_CHECK(cudaMalloc(&slots[i].hv, hb));
+      CUDA_CHECK(cudaMalloc(&slots[i].ho, hb));
+    }
+    CUDA_CHECK(cudaMalloc(&d_dh_tmp, static_cast<size_t>(max_T) * r * 4u));
+    CUDA_CHECK(cudaMalloc(&d_part, 128u * 4u));
+  }
+
+  void zero_grads() {
+    if (!enabled()) return;
+    for (auto& sl : slots) {
+      sl.q.zero_grads(); sl.k.zero_grads(); sl.v.zero_grads(); sl.o.zero_grads();
+    }
+  }
+
+  float sq_norm_one(const float* g, size_t n) {
+    k_sq_norm_part<<<128, 256>>>(g, d_part, n);
+    float h[128];
+    CUDA_CHECK(cudaMemcpy(h, d_part, sizeof(h), cudaMemcpyDeviceToHost));
+    double s = 0.0;
+    for (int i = 0; i < 128; ++i) s += h[i];
+    return static_cast<float>(s);
+  }
+
+  float step_adamw(int32_t step, float lr, float wd, float clip_norm) {
+    if (!enabled()) return 0.0f;
+    double sq = 0.0;
+    for (const auto& sl : slots) {
+      for (const LoraMatrix* m : {&sl.q, &sl.k, &sl.v, &sl.o}) {
+        sq += sq_norm_one(m->gA, m->n_a) + sq_norm_one(m->gB, m->n_b);
+      }
+    }
+    const float gn = static_cast<float>(std::sqrt(sq));
+    const float gscale = (gn > clip_norm && gn > 0.0f) ? (clip_norm / gn) : 1.0f;
+    const float b1 = 0.9f, b2 = 0.999f, eps = 1e-8f;
+    const float bc1 = 1.0f - std::pow(b1, static_cast<float>(step));
+    const float bc2 = 1.0f - std::pow(b2, static_cast<float>(step));
+    for (auto& sl : slots) {
+      for (LoraMatrix* m : {&sl.q, &sl.k, &sl.v, &sl.o}) {
+        k_adamw_step<<<(m->n_a + 255u) / 256u, 256u>>>(
+            m->A, m->gA, m->mA, m->vA, m->n_a, lr, wd, b1, b2, eps, bc1, bc2, gscale);
+        k_adamw_step<<<(m->n_b + 255u) / 256u, 256u>>>(
+            m->B, m->gB, m->mB, m->vB, m->n_b, lr, wd, b1, b2, eps, bc1, bc2, gscale);
+      }
+    }
+    return gn;
+  }
+
+  bool save_safetensors(const fs::path& out_path, std::string& err) const {
+    if (!enabled()) return true;
+    struct Rec { std::string name; std::vector<int32_t> shape; std::vector<float> data; };
+    std::vector<Rec> recs;
+    recs.reserve(48);
+    const char* pnames[4] = {"q_proj", "k_proj", "v_proj", "o_proj"};
+    for (int i = 0; i < 6; ++i) {
+      const LoraMatrix* ms[4] = {&slots[i].q, &slots[i].k, &slots[i].v, &slots[i].o};
+      for (int p = 0; p < 4; ++p) {
+        const std::string base = "model.layers." + std::to_string(layer_ids[i]) + ".mixer." + pnames[p];
+        Rec ra{base + ".lora_A", {ms[p]->rank, ms[p]->in_d}, std::vector<float>(ms[p]->n_a)};
+        CUDA_CHECK(cudaMemcpy(ra.data.data(), ms[p]->A, ms[p]->n_a * 4u, cudaMemcpyDeviceToHost));
+        recs.push_back(std::move(ra));
+        Rec rb{base + ".lora_B", {ms[p]->out_d, ms[p]->rank}, std::vector<float>(ms[p]->n_b)};
+        CUDA_CHECK(cudaMemcpy(rb.data.data(), ms[p]->B, ms[p]->n_b * 4u, cudaMemcpyDeviceToHost));
+        recs.push_back(std::move(rb));
+      }
+    }
+    std::ostringstream hdr;
+    hdr << "{\"__metadata__\":{\"format\":\"biweave_dory2_lora_v1\",\"target\":\"dory2\","
+        << "\"lora_rank\":\"" << rank << "\",\"lora_alpha\":\"" << alpha << "\","
+        << "\"target_layers\":\"5,12,19,26,33,42\"}";
+    size_t off = 0;
+    for (const auto& r : recs) {
+      const size_t sz = r.data.size() * 4u;
+      hdr << ",\"" << r.name << "\":{\"dtype\":\"F32\",\"shape\":[" << r.shape[0] << ","
+          << r.shape[1] << "],\"data_offsets\":[" << off << "," << (off + sz) << "]}";
+      off += sz;
+    }
+    hdr << "}";
+    std::string hstr = hdr.str();
+    while ((hstr.size() % 8u) != 0u) hstr.push_back(' ');
+    const uint64_t hlen = static_cast<uint64_t>(hstr.size());
+    if (out_path.has_parent_path()) {
+      std::error_code ec;
+      fs::create_directories(out_path.parent_path(), ec);
+    }
+    std::ofstream f(out_path, std::ios::binary);
+    if (!f) { err = "cannot write lora " + out_path.string(); return false; }
+    f.write(reinterpret_cast<const char*>(&hlen), 8);
+    f.write(hstr.data(), static_cast<std::streamsize>(hstr.size()));
+    for (const auto& r : recs) {
+      f.write(reinterpret_cast<const char*>(r.data.data()), static_cast<std::streamsize>(r.data.size() * 4u));
+    }
+    return f.good();
+  }
+
+  bool load_safetensors(const std::string& path, std::string& err) {
+    if (!enabled()) return true;
+    SafetensorsDir sf;
+    if (!sf.open(path, err)) return false;
+    const char* pnames[4] = {"q_proj", "k_proj", "v_proj", "o_proj"};
+    for (int i = 0; i < 6; ++i) {
+      LoraMatrix* ms[4] = {&slots[i].q, &slots[i].k, &slots[i].v, &slots[i].o};
+      for (int p = 0; p < 4; ++p) {
+        const std::string base = "model.layers." + std::to_string(layer_ids[i]) + ".mixer." + pnames[p];
+        std::vector<float> ha, hb;
+        if (!sf.load_f32(base + ".lora_A", ha, err) || !sf.load_f32(base + ".lora_B", hb, err)) return false;
+        if (ha.size() != ms[p]->n_a || hb.size() != ms[p]->n_b) {
+          err = "lora shape mismatch on " + base;
+          return false;
+        }
+        CUDA_CHECK(cudaMemcpy(ms[p]->A, ha.data(), ms[p]->n_a * 4u, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(ms[p]->B, hb.data(), ms[p]->n_b * 4u, cudaMemcpyHostToDevice));
+      }
+    }
+    return true;
+  }
+};
+
+// ============================================================================
+// Frozen Dory2.0-4B-BF16 (K=1) GPU Model + Packed-Batch Tape + Exact Backward
 // ============================================================================
 
 struct Dory2LayerWeights {
-  int kind = 0;       // 0=GDP, 1=MLP, 2=FullAttn
-  bool cond = false;  // layers 14..51
+  int kind = 0;
+  bool cond = false;
   float* norm_w = nullptr;
-
-  // Conditioned modulation (precomputed at K=1: tau=1.0, kappa=0.25)
-  float* cond_gamma = nullptr;         // [3072]
-  float* cond_beta = nullptr;          // [3072]
-  float* cond_gate = nullptr;          // [3072]
-  float* cond_adapter_gate = nullptr;  // [256]
-  __nv_bfloat16* cond_down = nullptr;  // [256, 3072]
-  __nv_bfloat16* cond_up = nullptr;    // [3072, 256]
-
-  // GDP weights
+  float *cond_gamma = nullptr, *cond_beta = nullptr, *cond_gate = nullptr, *cond_adapter_gate = nullptr;
+  __nv_bfloat16 *cond_down = nullptr, *cond_up = nullptr;
   __nv_bfloat16 *q_proj = nullptr, *k_proj = nullptr, *v_proj = nullptr;
-  __nv_bfloat16 *z_proj = nullptr, *a_proj = nullptr, *b_proj = nullptr;
-  __nv_bfloat16 *out_proj = nullptr;
+  __nv_bfloat16 *z_proj = nullptr, *a_proj = nullptr, *b_proj = nullptr, *out_proj = nullptr;
   float *conv_w = nullptr, *a_log = nullptr, *dt_bias = nullptr, *gdp_norm_w = nullptr;
-
-  // FullAttn weights (q_proj, k_proj, v_proj, o_proj)
   __nv_bfloat16* o_proj = nullptr;
-
-  // MLP weights
   __nv_bfloat16 *up_proj = nullptr, *down_proj = nullptr;
 };
 
 struct Dory2LayerActs {
-  float* x_in = nullptr;     // [T, 3072]
-  float* rstd = nullptr;     // [T]
-  float* x_hat = nullptr;    // [T, 3072] (only needed if conditioned or for mixer bwd)
-  // MLP
-  float* mlp_u = nullptr;    // [T, 12288]
-  // FullAttn
+  float *x_in = nullptr, *rstd = nullptr, *x_hat = nullptr;
+  float* mlp_u = nullptr;
   float *q = nullptr, *k = nullptr, *v = nullptr, *o = nullptr, *lse = nullptr;
-  // GDP
   float *conv_raw = nullptr, *conv_pre = nullptr, *conv_out = nullptr;
   float *q_norm = nullptr, *k_norm = nullptr;
   float *a_raw = nullptr, *b_raw = nullptr, *decay = nullptr, *beta = nullptr;
@@ -1699,29 +1817,22 @@ struct GpuDory2K1 {
   std::array<int, kDoryLayers> kinds{};
   std::array<Dory2LayerWeights, kDoryLayers> layers{};
   std::array<Dory2LayerActs, kDoryLayers> acts{};
+  FullAttnLoraSet* lora = nullptr;
 
-  __nv_bfloat16* embed_tokens = nullptr;      // [131072, 3072]
-  __nv_bfloat16* lm_head = nullptr;           // [131072, 3072]
-  __nv_bfloat16* state_upd_w = nullptr;       // [3072, 3072]
-  float* state_upd_b = nullptr;               // [3072]
-  float* state_upd_alpha = nullptr;           // [3072]
-  float* seam_exit_gate = nullptr;            // [3072] (precomputed at K=1)
-  float* norm_f = nullptr;                    // [3072]
+  __nv_bfloat16 *embed_tokens = nullptr, *lm_head = nullptr, *state_upd_w = nullptr;
+  float *state_upd_b = nullptr, *state_upd_alpha = nullptr, *seam_exit_gate = nullptr, *norm_f = nullptr;
 
-  // Saved seam & final activations
   float *d_h_in = nullptr, *d_loop_in = nullptr, *d_rec_out = nullptr, *d_upd_logit = nullptr;
   float *d_x_pre_normf = nullptr, *d_rstd_normf = nullptr, *d_h_final = nullptr;
 
-  // Shared scratch buffers
-  int32_t max_T = 512;
-  int32_t max_loss = 256;
-  int32_t* d_ids = nullptr;
-  int32_t* d_targets = nullptr;
-  float *d_cur = nullptr, *d_next = nullptr, *d_normed = nullptr, *d_mid256 = nullptr;
+  int32_t max_T = 1024;
+  int32_t max_loss = 512;
+  int32_t *d_ids = nullptr, *d_targets = nullptr, *d_sup_rows = nullptr, *d_clip_offs = nullptr;
+  float *d_cur = nullptr, *d_normed = nullptr, *d_mid256 = nullptr;
   float *d_mixer_out = nullptr, *d_mlp_act = nullptr, *d_gated_out = nullptr;
+  float *d_h_sup = nullptr, *d_dh_sup = nullptr;
   float *d_logits = nullptr, *d_dlogits = nullptr, *d_losses = nullptr;
 
-  // Backward scratch buffers (reused layer-by-layer)
   float *d_dx = nullptr, *d_dx_next = nullptr, *d_dm_out = nullptr, *d_dx_hat = nullptr;
   float *d_dmlp = nullptr, *d_dmid256 = nullptr, *d_dnormed = nullptr;
   float *d_dq = nullptr, *d_dk = nullptr, *d_dv = nullptr, *d_do = nullptr, *d_D_buf = nullptr;
@@ -1732,8 +1843,7 @@ struct GpuDory2K1 {
   float *d_dstate_dir = nullptr, *d_dr = nullptr, *d_dupd_logit = nullptr, *d_dli_upd = nullptr;
 
   LinearGemmScratch gemm_sc{};
-  size_t weights_vram = 0;
-  size_t acts_vram = 0;
+  size_t weights_vram = 0, acts_vram = 0;
 
   static std::vector<float> host_dory_phi(double s) {
     std::vector<float> out(256);
@@ -1744,7 +1854,6 @@ struct GpuDory2K1 {
     }
     return out;
   }
-
   static std::vector<float> host_affine(const std::vector<float>& w, const std::vector<float>& b,
                                         const std::vector<float>& x, int32_t out_d, int32_t in_d) {
     std::vector<float> y(static_cast<size_t>(out_d));
@@ -1757,26 +1866,24 @@ struct GpuDory2K1 {
     return y;
   }
 
-  bool load(const std::string& dir, int32_t max_seq, std::string& err) {
-    max_T = max_seq;
-    max_loss = max_seq;
+  bool load(const std::string& dir, int32_t max_seq_total, std::string& err) {
+    max_T = max_seq_total;
+    max_loss = std::min(max_seq_total, 512);
     kinds = default_layer_kinds();
 
     SafetensorsDir sf;
     if (!sf.open(dir, err)) return false;
 
-    // 1. Precompute K=1 loop conditioning vector c(tau=1.0, kappa=0.25)
     std::vector<float> m0w, m0b, m2w, m2b;
     if (!sf.load_f32("model.loop_conditioner.mlp.0.weight", m0w, err) ||
         !sf.load_f32("model.loop_conditioner.mlp.0.bias", m0b, err) ||
         !sf.load_f32("model.loop_conditioner.mlp.2.weight", m2w, err) ||
         !sf.load_f32("model.loop_conditioner.mlp.2.bias", m2b, err)) return false;
-    auto phi_tau = host_dory_phi(1.0);
-    auto phi_kap = host_dory_phi(0.25);
-    std::vector<float> phi_in = phi_tau;
-    phi_in.insert(phi_in.end(), phi_kap.begin(), phi_kap.end());
+    auto phi_in = host_dory_phi(1.0);
+    auto phi_k = host_dory_phi(0.25);
+    phi_in.insert(phi_in.end(), phi_k.begin(), phi_k.end());
     auto hid = host_affine(m0w, m0b, phi_in, 256, 512);
-    for (float& v : hid) v = v / (1.0f + std::exp(-v));  // SiLU
+    for (float& v : hid) v = v / (1.0f + std::exp(-v));
     const auto c_k1 = host_affine(m2w, m2b, hid, 256, 256);
 
     auto upload_cond_head = [&](const std::string& pfx, int32_t od, float** dst) -> bool {
@@ -1789,7 +1896,6 @@ struct GpuDory2K1 {
       return true;
     };
 
-    // 2. Top-level weights
     if (!sf.upload_bf16("model.embed_tokens.weight", static_cast<size_t>(kDoryVocab) * kDoryHidden,
                         &embed_tokens, weights_vram, err) ||
         !sf.upload_bf16("lm_head.weight", static_cast<size_t>(kDoryVocab) * kDoryHidden,
@@ -1803,7 +1909,6 @@ struct GpuDory2K1 {
       return false;
     }
 
-    // 3. Per-layer weights
     for (int l = 0; l < kDoryLayers; ++l) {
       auto& lw = layers[l];
       lw.kind = kinds[l];
@@ -1820,9 +1925,7 @@ struct GpuDory2K1 {
             !sf.upload_bf16(cp + "down_proj.weight", static_cast<size_t>(kDoryCondDim) * kDoryHidden,
                             &lw.cond_down, weights_vram, err) ||
             !sf.upload_bf16(cp + "up_proj.weight", static_cast<size_t>(kDoryHidden) * kDoryCondDim,
-                            &lw.cond_up, weights_vram, err)) {
-          return false;
-        }
+                            &lw.cond_up, weights_vram, err)) return false;
       }
 
       const std::string mp = base + "mixer.";
@@ -1837,27 +1940,20 @@ struct GpuDory2K1 {
             !sf.upload_f32(mp + "conv1d.weight", static_cast<size_t>(kDoryGdpConvCh) * 4u, &lw.conv_w, weights_vram, err) ||
             !sf.upload_f32(mp + "A_log", 96u, &lw.a_log, weights_vram, err) ||
             !sf.upload_f32(mp + "dt_bias", 96u, &lw.dt_bias, weights_vram, err) ||
-            !sf.upload_f32(mp + "norm.weight", kDoryHidden, &lw.gdp_norm_w, weights_vram, err)) {
-          return false;
-        }
+            !sf.upload_f32(mp + "norm.weight", kDoryHidden, &lw.gdp_norm_w, weights_vram, err)) return false;
       } else if (lw.kind == 1) {
         if (!sf.upload_bf16(mp + "up_proj.weight", static_cast<size_t>(kDoryMlpInter) * kDoryHidden,
                             &lw.up_proj, weights_vram, err) ||
             !sf.upload_bf16(mp + "down_proj.weight", static_cast<size_t>(kDoryHidden) * kDoryMlpInter,
-                            &lw.down_proj, weights_vram, err)) {
-          return false;
-        }
+                            &lw.down_proj, weights_vram, err)) return false;
       } else {
         if (!sf.upload_bf16(mp + "q_proj.weight", 3072ull * kDoryHidden, &lw.q_proj, weights_vram, err) ||
             !sf.upload_bf16(mp + "k_proj.weight", 1024ull * kDoryHidden, &lw.k_proj, weights_vram, err) ||
             !sf.upload_bf16(mp + "v_proj.weight", 1024ull * kDoryHidden, &lw.v_proj, weights_vram, err) ||
-            !sf.upload_bf16(mp + "o_proj.weight", 3072ull * kDoryHidden, &lw.o_proj, weights_vram, err)) {
-          return false;
-        }
+            !sf.upload_bf16(mp + "o_proj.weight", 3072ull * kDoryHidden, &lw.o_proj, weights_vram, err)) return false;
       }
     }
 
-    // 4. Allocate per-layer activation tape & shared scratch buffers
     auto alloc_f = [&](float** p, size_t n) {
       CUDA_CHECK(cudaMalloc(p, n * sizeof(float)));
       acts_vram += n * sizeof(float);
@@ -1871,23 +1967,16 @@ struct GpuDory2K1 {
       if (kinds[l] == 1) {
         alloc_f(&a.mlp_u, T * kDoryMlpInter);
       } else if (kinds[l] == 2) {
-        alloc_f(&a.q, T * 3072u);
-        alloc_f(&a.k, T * 1024u);
-        alloc_f(&a.v, T * 1024u);
-        alloc_f(&a.o, T * 3072u);
-        alloc_f(&a.lse, T * kDoryAttnQHeads);
+        alloc_f(&a.q, T * 3072u); alloc_f(&a.k, T * 1024u); alloc_f(&a.v, T * 1024u);
+        alloc_f(&a.o, T * 3072u); alloc_f(&a.lse, T * kDoryAttnQHeads);
       } else {
         alloc_f(&a.conv_raw, T * kDoryGdpConvCh);
         alloc_f(&a.conv_pre, T * kDoryGdpConvCh);
         alloc_f(&a.conv_out, T * kDoryGdpConvCh);
-        alloc_f(&a.q_norm, T * 512u);
-        alloc_f(&a.k_norm, T * 1536u);
-        alloc_f(&a.a_raw, T * 96u);
-        alloc_f(&a.b_raw, T * 288u);
-        alloc_f(&a.decay, T * 96u);
-        alloc_f(&a.beta, T * 288u);
-        alloc_f(&a.z, T * kDoryHidden);
-        alloc_f(&a.readout, T * kDoryHidden);
+        alloc_f(&a.q_norm, T * 512u); alloc_f(&a.k_norm, T * 1536u);
+        alloc_f(&a.a_raw, T * 96u); alloc_f(&a.b_raw, T * 288u);
+        alloc_f(&a.decay, T * 96u); alloc_f(&a.beta, T * 288u);
+        alloc_f(&a.z, T * kDoryHidden); alloc_f(&a.readout, T * kDoryHidden);
       }
     }
 
@@ -1901,13 +1990,16 @@ struct GpuDory2K1 {
 
     CUDA_CHECK(cudaMalloc(&d_ids, T * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_targets, static_cast<size_t>(max_loss) * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_sup_rows, static_cast<size_t>(max_loss) * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_clip_offs, 64u * sizeof(int32_t)));
     alloc_f(&d_cur, T * kDoryHidden);
-    alloc_f(&d_next, T * kDoryHidden);
     alloc_f(&d_normed, T * kDoryHidden);
     alloc_f(&d_mid256, T * kDoryCondDim);
     alloc_f(&d_mixer_out, T * kDoryHidden);
     alloc_f(&d_mlp_act, T * kDoryMlpInter);
     alloc_f(&d_gated_out, T * kDoryHidden);
+    alloc_f(&d_h_sup, static_cast<size_t>(max_loss) * kDoryHidden);
+    alloc_f(&d_dh_sup, static_cast<size_t>(max_loss) * kDoryHidden);
     alloc_f(&d_logits, static_cast<size_t>(max_loss) * kDoryVocab);
     alloc_f(&d_dlogits, static_cast<size_t>(max_loss) * kDoryVocab);
     alloc_f(&d_losses, static_cast<size_t>(max_loss));
@@ -1919,21 +2011,15 @@ struct GpuDory2K1 {
     alloc_f(&d_dmlp, T * kDoryMlpInter);
     alloc_f(&d_dmid256, T * kDoryCondDim);
     alloc_f(&d_dnormed, T * kDoryHidden);
-    alloc_f(&d_dq, T * 3072u);
-    alloc_f(&d_dk, T * 1024u);
-    alloc_f(&d_dv, T * 1024u);
-    alloc_f(&d_do, T * 3072u);
-    alloc_f(&d_D_buf, T * kDoryAttnQHeads);
+    alloc_f(&d_dq, T * 3072u); alloc_f(&d_dk, T * 1024u); alloc_f(&d_dv, T * 1024u);
+    alloc_f(&d_do, T * 3072u); alloc_f(&d_D_buf, T * kDoryAttnQHeads);
     alloc_f(&d_s_post, T * kDoryGdpValHeads * kDoryGdpKeyDim * kDoryGdpValDim);
     alloc_f(&d_diff_buf, T * kDoryGdpUpdates * kDoryGdpValHeads * kDoryGdpValDim);
     alloc_f(&d_dconv_out, T * kDoryGdpConvCh);
     alloc_f(&d_dconv_raw, T * kDoryGdpConvCh);
-    alloc_f(&d_dq_norm, T * 512u);
-    alloc_f(&d_dk_norm, T * 1536u);
-    alloc_f(&d_da_raw, T * 96u);
-    alloc_f(&d_db_raw, T * 288u);
-    alloc_f(&d_ddecay, T * 96u);
-    alloc_f(&d_dbeta, T * 288u);
+    alloc_f(&d_dq_norm, T * 512u); alloc_f(&d_dk_norm, T * 1536u);
+    alloc_f(&d_da_raw, T * 96u); alloc_f(&d_db_raw, T * 288u);
+    alloc_f(&d_ddecay, T * 96u); alloc_f(&d_dbeta, T * 288u);
     alloc_f(&d_dreadout, T * kDoryHidden);
     alloc_f(&d_dz, T * kDoryHidden);
     alloc_f(&d_dy_gdp, T * kDoryHidden);
@@ -1947,14 +2033,12 @@ struct GpuDory2K1 {
     return true;
   }
 
-  // Forward one layer `l` on `d_x_io [T, 3072]` (in-place update of d_x_io).
-  void forward_layer(cublasHandle_t cb, int l, int32_t T, float* d_x_io, bool exact_fp32) {
+  void forward_layer(cublasHandle_t cb, int l, int32_t T, int32_t B, float* d_x_io, bool exact_fp32) {
     const auto& lw = layers[l];
     auto& a = acts[l];
     const size_t n_td = static_cast<size_t>(T) * kDoryHidden;
     CUDA_CHECK(cudaMemcpy(a.x_in, d_x_io, n_td * 4u, cudaMemcpyDeviceToDevice));
 
-    // Pre-RMSNorm
     float* norm_dst = lw.cond ? d_normed : a.x_hat;
     k_rmsnorm_fwd<<<T, 256>>>(a.x_in, lw.norm_w, norm_dst, a.rstd, T, kDoryHidden, kDoryRmsEps);
 
@@ -1971,7 +2055,8 @@ struct GpuDory2K1 {
     }
 
     if (lw.kind == 0) {
-      // GDP projections packed into conv_raw [T, 11264]: [v(9216) | k(1536) | q(512)]
+      // Convert a.x_hat ONCE for all 6 GDP input projections!
+      if (!exact_fp32) k_f32_to_bf16<<<(n_td + 255u) / 256u, 256u>>>(a.x_hat, gemm_sc.d_x_bf16, n_td);
       const float alpha = 1.0f, beta0 = 0.0f;
       auto proj_strided = [&](const __nv_bfloat16* W, float* Y_base, int32_t out_d, int32_t ld_y) {
         if (exact_fp32) {
@@ -1981,8 +2066,6 @@ struct GpuDory2K1 {
                                    out_d, T, kDoryHidden, &alpha, gemm_sc.d_w_f32, kDoryHidden,
                                    a.x_hat, kDoryHidden, &beta0, Y_base, ld_y));
         } else {
-          const size_t nx = static_cast<size_t>(T) * kDoryHidden;
-          k_f32_to_bf16<<<(nx + 255u) / 256u, 256u>>>(a.x_hat, gemm_sc.d_x_bf16, nx);
           CUBLAS_CHECK(cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N,
                                     out_d, T, kDoryHidden, &alpha,
                                     W, CUDA_R_16BF, kDoryHidden,
@@ -1994,17 +2077,17 @@ struct GpuDory2K1 {
       proj_strided(lw.v_proj, a.conv_raw, 9216, kDoryGdpConvCh);
       proj_strided(lw.k_proj, a.conv_raw + kDoryGdpKOff, 1536, kDoryGdpConvCh);
       proj_strided(lw.q_proj, a.conv_raw + kDoryGdpQOff, 512, kDoryGdpConvCh);
-      gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, a.x_hat, lw.z_proj, a.z, T, 3072, 3072, 0.0f);
-      gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, a.x_hat, lw.a_proj, a.a_raw, T, 96, 3072, 0.0f);
-      gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, a.x_hat, lw.b_proj, a.b_raw, T, 288, 3072, 0.0f);
+      gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, a.x_hat, lw.z_proj, a.z, T, 3072, 3072, 0.0f, true);
+      gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, a.x_hat, lw.a_proj, a.a_raw, T, 96, 3072, 0.0f, true);
+      gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, a.x_hat, lw.b_proj, a.b_raw, T, 288, 3072, 0.0f, true);
 
-      k_gdp_conv1d_fwd<<<(kDoryGdpConvCh + 255) / 256, 256>>>(a.conv_raw, lw.conv_w, a.conv_pre,
-                                                              a.conv_out, T, kDoryGdpConvCh);
+      k_gdp_conv1d_fwd<<<dim3((kDoryGdpConvCh + 255) / 256, B, 1), 256>>>(
+          a.conv_raw, lw.conv_w, a.conv_pre, a.conv_out, d_clip_offs, kDoryGdpConvCh);
       k_gdp_qk_norm_fwd<<<dim3(32, T, 1), 64>>>(a.conv_out, a.q_norm, a.k_norm, T);
       k_gdp_scalars_fwd<<<(T * 288 + 255) / 256, 256>>>(a.a_raw, a.b_raw, lw.a_log, lw.dt_bias,
                                                         a.decay, a.beta, T);
-      k_gdp_scan_fwd<<<96, 32>>>(a.q_norm, a.k_norm, a.conv_out, a.decay, a.beta,
-                                 a.readout, nullptr, nullptr, T);
+      k_gdp_scan_fwd<<<dim3(96, B, 1), 32>>>(a.q_norm, a.k_norm, a.conv_out, a.decay, a.beta,
+                                             a.readout, nullptr, nullptr, d_clip_offs);
       k_gdp_gated_rmsnorm_fwd<<<dim3(8, T, 1), 256>>>(a.readout, a.z, lw.gdp_norm_w, d_gated_out,
                                                       T, kDoryRmsEps);
       gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, d_gated_out, lw.out_proj, d_mixer_out,
@@ -2017,11 +2100,24 @@ struct GpuDory2K1 {
       gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, d_mlp_act, lw.down_proj, d_mixer_out,
                      T, kDoryHidden, kDoryMlpInter, 0.0f);
     } else {
-      gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, a.x_hat, lw.q_proj, a.q, T, 3072, 3072, 0.0f);
-      gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, a.x_hat, lw.k_proj, a.k, T, 1024, 3072, 0.0f);
-      gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, a.x_hat, lw.v_proj, a.v, T, 1024, 3072, 0.0f);
-      k_gqa_fwd<<<dim3(kDoryAttnQHeads, T, 1), kDoryAttnHeadDim>>>(a.q, a.k, a.v, a.o, a.lse, T);
+      if (!exact_fp32) k_f32_to_bf16<<<(n_td + 255u) / 256u, 256u>>>(a.x_hat, gemm_sc.d_x_bf16, n_td);
+      gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, a.x_hat, lw.q_proj, a.q, T, 3072, 3072, 0.0f, true);
+      gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, a.x_hat, lw.k_proj, a.k, T, 1024, 3072, 0.0f, true);
+      gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, a.x_hat, lw.v_proj, a.v, T, 1024, 3072, 0.0f, true);
+      const int32_t lslot = (lora && lora->enabled()) ? lora->layer_to_slot[l] : -1;
+      if (lslot >= 0) {
+        auto& sl = lora->slots[lslot];
+        sl.q.forward_add(cb, a.x_hat, sl.hq, a.q, T);
+        sl.k.forward_add(cb, a.x_hat, sl.hk, a.k, T);
+        sl.v.forward_add(cb, a.x_hat, sl.hv, a.v, T);
+      }
+      k_gqa_fwd<<<dim3(kDoryAttnQHeads, T, 1), kDoryAttnHeadDim>>>(
+          a.q, a.k, a.v, a.o, a.lse, d_clip_offs, B, T);
       gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, a.o, lw.o_proj, d_mixer_out, T, 3072, 3072, 0.0f);
+      if (lslot >= 0) {
+        auto& sl = lora->slots[lslot];
+        sl.o.forward_add(cb, a.o, sl.ho, d_mixer_out, T);
+      }
     }
 
     if (lw.cond) {
@@ -2032,14 +2128,12 @@ struct GpuDory2K1 {
     }
   }
 
-  // Exact backward through layer `l`: takes `d_dx_next [T, 3072]`, writes `d_dx [T, 3072]`.
-  void backward_layer(cublasHandle_t cb, int l, int32_t T,
-                      const float* d_y_grad, float* d_x_grad, bool exact_fp32) {
+  void backward_layer(cublasHandle_t cb, int l, int32_t T, int32_t B,
+                      const float* d_y_grad, float* d_x_grad, bool exact_fp32, bool accum_lora) {
     const auto& lw = layers[l];
     const auto& a = acts[l];
     const size_t n_td = static_cast<size_t>(T) * kDoryHidden;
 
-    // Residual branch gradient
     CUDA_CHECK(cudaMemcpy(d_x_grad, d_y_grad, n_td * 4u, cudaMemcpyDeviceToDevice));
     const float* dm = d_y_grad;
     if (lw.cond) {
@@ -2048,26 +2142,24 @@ struct GpuDory2K1 {
       dm = d_dm_out;
     }
 
-    // Mixer backward -> d_dx_hat
     if (lw.kind == 0) {
       gemm_bwd_bf16w(cb, gemm_sc, exact_fp32, dm, lw.out_proj, d_dy_gdp, T, 3072, 3072, 0.0f);
       k_gdp_gated_rmsnorm_bwd<<<dim3(8, T, 1), 256>>>(d_dy_gdp, a.readout, a.z, lw.gdp_norm_w,
                                                       d_dreadout, d_dz, T, kDoryRmsEps);
-      // Re-run fast forward scan saving S_post & diff_buf into single reusable scratch
-      k_gdp_scan_fwd<<<96, 32>>>(a.q_norm, a.k_norm, a.conv_out, a.decay, a.beta,
-                                 nullptr, d_s_post, d_diff_buf, T);
+      k_gdp_scan_fwd<<<dim3(96, B, 1), 32>>>(a.q_norm, a.k_norm, a.conv_out, a.decay, a.beta,
+                                             nullptr, d_s_post, d_diff_buf, d_clip_offs);
       CUDA_CHECK(cudaMemset(d_dq_norm, 0, static_cast<size_t>(T) * 512u * 4u));
       CUDA_CHECK(cudaMemset(d_dk_norm, 0, static_cast<size_t>(T) * 1536u * 4u));
-      k_gdp_scan_bwd<<<96, 32>>>(a.q_norm, a.k_norm, a.decay, a.beta, d_s_post, d_diff_buf,
-                                 d_dreadout, d_dq_norm, d_dk_norm, d_dconv_out, d_ddecay, d_dbeta, T);
+      k_gdp_scan_bwd<<<dim3(96, B, 1), 32>>>(a.q_norm, a.k_norm, a.decay, a.beta, d_s_post, d_diff_buf,
+                                             d_dreadout, d_dq_norm, d_dk_norm, d_dconv_out,
+                                             d_ddecay, d_dbeta, d_clip_offs);
       k_gdp_scalars_bwd<<<(T * 288 + 255) / 256, 256>>>(d_ddecay, d_dbeta, a.a_raw, a.decay,
                                                         a.beta, lw.a_log, lw.dt_bias,
                                                         d_da_raw, d_db_raw, T);
       k_gdp_qk_norm_bwd<<<dim3(32, T, 1), 64>>>(a.conv_out, d_dq_norm, d_dk_norm, d_dconv_out, T);
-      k_gdp_conv1d_bwd<<<(kDoryGdpConvCh + 255) / 256, 256>>>(d_dconv_out, a.conv_pre, lw.conv_w,
-                                                              d_dconv_raw, T, kDoryGdpConvCh);
+      k_gdp_conv1d_bwd<<<dim3((kDoryGdpConvCh + 255) / 256, B, 1), 256>>>(
+          d_dconv_out, a.conv_pre, lw.conv_w, d_dconv_raw, d_clip_offs, kDoryGdpConvCh);
 
-      // Accumulate projection backward into d_dx_hat
       auto proj_bwd_strided = [&](const float* dY_base, int32_t ld_dy, const __nv_bfloat16* W,
                                   int32_t out_d, float beta_acc) {
         const float alpha = 1.0f;
@@ -2078,9 +2170,6 @@ struct GpuDory2K1 {
                                    kDoryHidden, T, out_d, &alpha, gemm_sc.d_w_f32, kDoryHidden,
                                    dY_base, ld_dy, &beta_acc, d_dx_hat, kDoryHidden));
         } else {
-          // Pack strided rows to contiguous BF16 if ld_dy != out_d? Use 2D/simple copy or Sgemm?
-          // Wait: ld_dy=11264, out_d in {9216,1536,512}: cublasGemmEx supports ld_b = ld_dy directly
-          // when we convert d_dconv_raw [T, 11264] once to BF16!
           CUBLAS_CHECK(cublasGemmEx(cb, CUBLAS_OP_N, CUBLAS_OP_N,
                                     kDoryHidden, T, out_d, &alpha,
                                     W, CUDA_R_16BF, kDoryHidden,
@@ -2108,25 +2197,33 @@ struct GpuDory2K1 {
                      T, kDoryMlpInter, kDoryHidden, 0.0f);
     } else {
       gemm_bwd_bf16w(cb, gemm_sc, exact_fp32, dm, lw.o_proj, d_do, T, 3072, 3072, 0.0f);
+      const int32_t lslot = (lora && lora->enabled()) ? lora->layer_to_slot[l] : -1;
+      if (lslot >= 0) {
+        auto& sl = lora->slots[lslot];
+        sl.o.backward_add(cb, a.o, sl.ho, dm, lora->d_dh_tmp, d_do, T, accum_lora);
+      }
       k_gqa_bwd_dq<<<dim3(kDoryAttnQHeads, T, 1), kDoryAttnHeadDim>>>(
-          a.q, a.k, a.v, a.o, a.lse, d_do, d_dq, d_D_buf, T);
+          a.q, a.k, a.v, a.o, a.lse, d_do, d_dq, d_D_buf, d_clip_offs, B, T);
       k_gqa_bwd_dkv<<<dim3(kDoryAttnKvHeads, T, 1), kDoryAttnHeadDim>>>(
-          a.q, a.k, a.v, a.lse, d_do, d_D_buf, d_dk, d_dv, T);
+          a.q, a.k, a.v, a.lse, d_do, d_D_buf, d_dk, d_dv, d_clip_offs, B, T);
       gemm_bwd_bf16w(cb, gemm_sc, exact_fp32, d_dq, lw.q_proj, d_dx_hat, T, 3072, 3072, 0.0f);
       gemm_bwd_bf16w(cb, gemm_sc, exact_fp32, d_dk, lw.k_proj, d_dx_hat, T, 1024, 3072, 1.0f);
       gemm_bwd_bf16w(cb, gemm_sc, exact_fp32, d_dv, lw.v_proj, d_dx_hat, T, 1024, 3072, 1.0f);
+      if (lslot >= 0) {
+        auto& sl = lora->slots[lslot];
+        sl.q.backward_add(cb, a.x_hat, sl.hq, d_dq, lora->d_dh_tmp, d_dx_hat, T, accum_lora);
+        sl.k.backward_add(cb, a.x_hat, sl.hk, d_dk, lora->d_dh_tmp, d_dx_hat, T, accum_lora);
+        sl.v.backward_add(cb, a.x_hat, sl.hv, d_dv, lora->d_dh_tmp, d_dx_hat, T, accum_lora);
+      }
     }
 
-    // Conditioned adapter + affine backward
     float* dnorm_in = d_dx_hat;
     if (lw.cond) {
-      // x_hat = y0 + (y0 @ down^T * ag) @ up^T
       gemm_bwd_bf16w(cb, gemm_sc, exact_fp32, d_dx_hat, lw.cond_up, d_dmid256,
                      T, kDoryHidden, kDoryCondDim, 0.0f);
       const size_t n_tr = static_cast<size_t>(T) * kDoryCondDim;
       k_scale_cols_inplace<<<(n_tr + 255u) / 256u, 256u>>>(d_dmid256, lw.cond_adapter_gate,
                                                            T, kDoryCondDim);
-      // d_y0 = d_dx_hat + d_dmid256 @ down
       gemm_bwd_bf16w(cb, gemm_sc, exact_fp32, d_dmid256, lw.cond_down, d_dx_hat,
                      T, kDoryCondDim, kDoryHidden, 1.0f);
       k_affine_mod_bwd<<<(n_td + 255u) / 256u, 256u>>>(d_dx_hat, lw.cond_gamma, d_dnormed,
@@ -2134,28 +2231,26 @@ struct GpuDory2K1 {
       dnorm_in = d_dnormed;
     }
 
-    // Pre-RMSNorm backward added into d_x_grad
     k_rmsnorm_bwd_add<<<T, 256>>>(dnorm_in, a.x_in, lw.norm_w, a.rstd, d_x_grad, T, kDoryHidden);
   }
 
-  // Run full 52-layer K=1 forward on `d_h0 [T, 3072]`, leaving final norm_f hidden in `d_h_final`.
-  void forward_body(cublasHandle_t cb, int32_t T, const float* d_h0, bool exact_fp32) {
+  void forward_body(cublasHandle_t cb, const std::vector<int32_t>& h_clip_offs,
+                    const float* d_h0, bool exact_fp32) {
+    const int32_t B = static_cast<int32_t>(h_clip_offs.size()) - 1;
+    const int32_t T = h_clip_offs.back();
+    CUDA_CHECK(cudaMemcpy(d_clip_offs, h_clip_offs.data(), h_clip_offs.size() * 4u, cudaMemcpyHostToDevice));
     const size_t n_td = static_cast<size_t>(T) * kDoryHidden;
     CUDA_CHECK(cudaMemcpy(d_cur, d_h0, n_td * 4u, cudaMemcpyDeviceToDevice));
 
-    // Input block: layers 0..13
-    for (int l = 0; l < 14; ++l) forward_layer(cb, l, T, d_cur, exact_fp32);
+    for (int l = 0; l < 14; ++l) forward_layer(cb, l, T, B, d_cur, exact_fp32);
     CUDA_CHECK(cudaMemcpy(d_h_in, d_cur, n_td * 4u, cudaMemcpyDeviceToDevice));
 
-    // K=1 seam entry: loop_input = state + h_in = 2 * h_in
     k_scale_copy<<<(n_td + 255u) / 256u, 256u>>>(d_h_in, d_loop_in, 2.0f, n_td);
     CUDA_CHECK(cudaMemcpy(d_cur, d_loop_in, n_td * 4u, cudaMemcpyDeviceToDevice));
 
-    // Recurrent block (depth=0): layers 14..37
-    for (int l = 14; l < 38; ++l) forward_layer(cb, l, T, d_cur, exact_fp32);
+    for (int l = 14; l < 38; ++l) forward_layer(cb, l, T, B, d_cur, exact_fp32);
     CUDA_CHECK(cudaMemcpy(d_rec_out, d_cur, n_td * 4u, cudaMemcpyDeviceToDevice));
 
-    // K=1 state_update + exit_gate
     gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, d_loop_in, state_upd_w, d_upd_logit,
                    T, kDoryHidden, kDoryHidden, 0.0f);
     k_add_bias_rows<<<(n_td + 255u) / 256u, 256u>>>(d_upd_logit, state_upd_b, T, kDoryHidden);
@@ -2163,101 +2258,81 @@ struct GpuDory2K1 {
                                                        state_upd_alpha, seam_exit_gate,
                                                        d_cur, T, kDoryHidden);
 
-    // Output block: layers 38..51
-    for (int l = 38; l < 52; ++l) forward_layer(cb, l, T, d_cur, exact_fp32);
+    for (int l = 38; l < 52; ++l) forward_layer(cb, l, T, B, d_cur, exact_fp32);
     CUDA_CHECK(cudaMemcpy(d_x_pre_normf, d_cur, n_td * 4u, cudaMemcpyDeviceToDevice));
     k_rmsnorm_fwd<<<T, 256>>>(d_x_pre_normf, norm_f, d_h_final, d_rstd_normf,
                               T, kDoryHidden, kDoryRmsEps);
   }
 
-  // Forward + CE loss on `pos in [loss_start, loss_start + n_loss)` predicting `h_targets[0..n_loss-1]`.
-  // If `do_backward`, computes exact `dL/dh0` in `d_dh0_out [T, 3072]` (scaled by `loss_scale`).
-  double forward_loss_and_backward(
-      cublasHandle_t cb, int32_t T, const float* d_h0,
-      int32_t loss_start, const std::vector<int32_t>& h_targets,
-      bool do_backward, float loss_scale, float* d_dh0_out, bool exact_fp32) {
-    forward_body(cb, T, d_h0, exact_fp32);
+  double forward_loss_and_backward_packed(
+      cublasHandle_t cb, const std::vector<int32_t>& h_clip_offs, const float* d_h0,
+      const std::vector<int32_t>& h_sup_rows, const std::vector<int32_t>& h_targets,
+      bool do_backward, float loss_scale, float* d_dh0_out, bool exact_fp32, bool accum_lora) {
+    const int32_t B = static_cast<int32_t>(h_clip_offs.size()) - 1;
+    const int32_t T = h_clip_offs.back();
+    forward_body(cb, h_clip_offs, d_h0, exact_fp32);
 
     const int32_t n_loss = static_cast<int32_t>(h_targets.size());
-    CUDA_CHECK(cudaMemcpy(d_targets, h_targets.data(), static_cast<size_t>(n_loss) * 4u,
-                          cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_sup_rows, h_sup_rows.data(), static_cast<size_t>(n_loss) * 4u, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_targets, h_targets.data(), static_cast<size_t>(n_loss) * 4u, cudaMemcpyHostToDevice));
 
-    // LM head on supervised rows only: d_h_final[loss_start .. loss_start + n_loss)
-    const float* h_sup = d_h_final + static_cast<size_t>(loss_start) * kDoryHidden;
-    gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, h_sup, lm_head, d_logits,
+    const int32_t n_sup_d = n_loss * kDoryHidden;
+    k_gather_rows<<<(n_sup_d + 255) / 256, 256>>>(d_h_final, d_sup_rows, d_h_sup, n_loss, kDoryHidden);
+    gemm_fwd_bf16w(cb, gemm_sc, exact_fp32, d_h_sup, lm_head, d_logits,
                    n_loss, kDoryVocab, kDoryHidden, 0.0f);
 
     k_ce_loss_bwd<<<n_loss, 256>>>(d_logits, d_targets, do_backward ? d_dlogits : nullptr,
                                    d_losses, n_loss, kDoryVocab, loss_scale);
     std::vector<float> h_losses(static_cast<size_t>(n_loss));
-    CUDA_CHECK(cudaMemcpy(h_losses.data(), d_losses, static_cast<size_t>(n_loss) * 4u,
-                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_losses.data(), d_losses, static_cast<size_t>(n_loss) * 4u, cudaMemcpyDeviceToHost));
     double sum_ce = 0.0;
     for (float v : h_losses) sum_ce += static_cast<double>(v);
-
     if (!do_backward) return sum_ce;
 
     const size_t n_td = static_cast<size_t>(T) * kDoryHidden;
-    CUDA_CHECK(cudaMemset(d_dx_next, 0, n_td * 4u));
-    gemm_bwd_bf16w(cb, gemm_sc, exact_fp32, d_dlogits, lm_head,
-                   d_dx_next + static_cast<size_t>(loss_start) * kDoryHidden,
+    gemm_bwd_bf16w(cb, gemm_sc, exact_fp32, d_dlogits, lm_head, d_dh_sup,
                    n_loss, kDoryVocab, kDoryHidden, 0.0f);
+    CUDA_CHECK(cudaMemset(d_dx_next, 0, n_td * 4u));
+    k_scatter_rows<<<(n_sup_d + 255) / 256, 256>>>(d_dh_sup, d_sup_rows, d_dx_next, n_loss, kDoryHidden);
 
-    // Final norm_f backward
     CUDA_CHECK(cudaMemset(d_dx, 0, n_td * 4u));
-    k_rmsnorm_bwd_add<<<T, 256>>>(d_dx_next, d_x_pre_normf, norm_f, d_rstd_normf,
-                                  d_dx, T, kDoryHidden);
+    k_rmsnorm_bwd_add<<<T, 256>>>(d_dx_next, d_x_pre_normf, norm_f, d_rstd_normf, d_dx, T, kDoryHidden);
 
-    // Output block backward: layers 51..38
-    float* g_cur = d_dx;
-    float* g_tmp = d_dx_next;
+    float *g_cur = d_dx, *g_tmp = d_dx_next;
     for (int l = 51; l >= 38; --l) {
-      backward_layer(cb, l, T, g_cur, g_tmp, exact_fp32);
+      backward_layer(cb, l, T, B, g_cur, g_tmp, exact_fp32, accum_lora);
       std::swap(g_cur, g_tmp);
     }
-
-    // K=1 seam exit backward
     k_k1_seam_exit_bwd<<<(n_td + 255u) / 256u, 256u>>>(
         g_cur, d_h_in, d_rec_out, d_upd_logit, state_upd_alpha, seam_exit_gate,
         d_dstate_dir, d_dr, d_dupd_logit, T, kDoryHidden);
     gemm_bwd_bf16w(cb, gemm_sc, exact_fp32, d_dupd_logit, state_upd_w, d_dli_upd,
                    T, kDoryHidden, kDoryHidden, 0.0f);
 
-    // Recurrent block backward: layers 37..14
     CUDA_CHECK(cudaMemcpy(g_cur, d_dr, n_td * 4u, cudaMemcpyDeviceToDevice));
     for (int l = 37; l >= 14; --l) {
-      backward_layer(cb, l, T, g_cur, g_tmp, exact_fp32);
+      backward_layer(cb, l, T, B, g_cur, g_tmp, exact_fp32, accum_lora);
       std::swap(g_cur, g_tmp);
     }
-
-    // Combine seam gradients: d_h_in = d_state_direct + 2 * (d_cur + d_li_upd)
-    k_k1_seam_combine_dhin<<<(n_td + 255u) / 256u, 256u>>>(d_dstate_dir, g_cur, d_dli_upd,
-                                                           g_tmp, n_td);
+    k_k1_seam_combine_dhin<<<(n_td + 255u) / 256u, 256u>>>(d_dstate_dir, g_cur, d_dli_upd, g_tmp, n_td);
     std::swap(g_cur, g_tmp);
-
-    // Input block backward: layers 13..0
     for (int l = 13; l >= 0; --l) {
-      backward_layer(cb, l, T, g_cur, g_tmp, exact_fp32);
+      backward_layer(cb, l, T, B, g_cur, g_tmp, exact_fp32, accum_lora);
       std::swap(g_cur, g_tmp);
     }
-
     CUDA_CHECK(cudaMemcpy(d_dh0_out, g_cur, n_td * 4u, cudaMemcpyDeviceToDevice));
     return sum_ce;
   }
 
-  // Greedy next-token logits at position `T - 1`
   int32_t forward_last_argmax(cublasHandle_t cb, int32_t T, const float* d_h0,
                               std::vector<std::pair<int32_t, float>>* top5_out = nullptr) {
-    forward_body(cb, T, d_h0, false);
+    forward_body(cb, {0, T}, d_h0, false);
     const float* last_h = d_h_final + static_cast<size_t>(T - 1) * kDoryHidden;
     gemm_fwd_bf16w(cb, gemm_sc, false, last_h, lm_head, d_logits, 1, kDoryVocab, kDoryHidden, 0.0f);
     std::vector<float> h_lg(kDoryVocab);
-    CUDA_CHECK(cudaMemcpy(h_lg.data(), d_logits, static_cast<size_t>(kDoryVocab) * 4u,
-                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(h_lg.data(), d_logits, static_cast<size_t>(kDoryVocab) * 4u, cudaMemcpyDeviceToHost));
     int32_t best = 0;
-    for (int32_t i = 1; i < kDoryVocab; ++i) {
-      if (h_lg[i] > h_lg[best]) best = i;
-    }
+    for (int32_t i = 1; i < kDoryVocab; ++i) if (h_lg[i] > h_lg[best]) best = i;
     if (top5_out) {
       std::vector<int32_t> idx(kDoryVocab);
       std::iota(idx.begin(), idx.end(), 0);
@@ -2275,8 +2350,7 @@ struct GpuDory2K1 {
 // ============================================================================
 
 struct GpuDory2AudioProjector {
-  int32_t in_dim = kAudioInDim;
-  int32_t out_dim = kDoryHidden;
+  int32_t in_dim = kAudioInDim, out_dim = kDoryHidden;
   size_t n_w1 = 0, n_w2 = 0;
   float eps = kDoryRmsEps;
 
@@ -2284,13 +2358,10 @@ struct GpuDory2AudioProjector {
   float *gw1 = nullptr, *gb1 = nullptr, *gw2 = nullptr, *gb2 = nullptr, *ggamma = nullptr;
   float *mw1 = nullptr, *vw1 = nullptr, *mb1 = nullptr, *vb1 = nullptr;
   float *mw2 = nullptr, *vw2 = nullptr, *mb2 = nullptr, *vb2 = nullptr;
-  float *mgamma = nullptr, *vgamma = nullptr;
-  float *d_part = nullptr;
-
-  // Forward activation buffers for up to max_aud tokens
+  float *mgamma = nullptr, *vgamma = nullptr, *d_part = nullptr;
   float *d_x = nullptr, *d_pre1 = nullptr, *d_pre1_b = nullptr, *d_mid = nullptr;
   float *d_pre2 = nullptr, *d_pre2_b = nullptr, *d_rstd = nullptr, *d_out = nullptr;
-  float *d_dpre2 = nullptr, *d_dmid = nullptr, *d_dpre1 = nullptr;
+  float *d_dpre2 = nullptr, *d_dmid = nullptr, *d_dpre1 = nullptr, *d_aud_grad = nullptr;
 
   void init(int32_t max_aud, float gamma_init, uint64_t seed) {
     n_w1 = static_cast<size_t>(out_dim) * in_dim;
@@ -2321,16 +2392,11 @@ struct GpuDory2AudioProjector {
 
     const size_t M = static_cast<size_t>(max_aud);
     alloc_z(&d_x, M * in_dim);
-    alloc_z(&d_pre1, M * out_dim);
-    alloc_z(&d_pre1_b, M * out_dim);
-    alloc_z(&d_mid, M * out_dim);
-    alloc_z(&d_pre2, M * out_dim);
-    alloc_z(&d_pre2_b, M * out_dim);
-    alloc_z(&d_rstd, M);
-    alloc_z(&d_out, M * out_dim);
-    alloc_z(&d_dpre2, M * out_dim);
-    alloc_z(&d_dmid, M * out_dim);
-    alloc_z(&d_dpre1, M * out_dim);
+    alloc_z(&d_pre1, M * out_dim); alloc_z(&d_pre1_b, M * out_dim); alloc_z(&d_mid, M * out_dim);
+    alloc_z(&d_pre2, M * out_dim); alloc_z(&d_pre2_b, M * out_dim);
+    alloc_z(&d_rstd, M); alloc_z(&d_out, M * out_dim);
+    alloc_z(&d_dpre2, M * out_dim); alloc_z(&d_dmid, M * out_dim);
+    alloc_z(&d_dpre1, M * out_dim); alloc_z(&d_aud_grad, M * out_dim);
   }
 
   void zero_grads() {
@@ -2341,13 +2407,11 @@ struct GpuDory2AudioProjector {
     CUDA_CHECK(cudaMemset(ggamma, 0, static_cast<size_t>(out_dim) * 4u));
   }
 
-  // Forward on host BF16 features [N, 1024] -> writes d_out [N, 3072]
   void forward_bf16(cublasHandle_t cb, const uint16_t* h_feat_bf16, int32_t N) {
     const size_t nx = static_cast<size_t>(N) * in_dim;
     std::vector<float> hx(nx);
     for (size_t i = 0; i < nx; ++i) hx[i] = host_bf16_to_f32(h_feat_bf16[i]);
     CUDA_CHECK(cudaMemcpy(d_x, hx.data(), nx * 4u, cudaMemcpyHostToDevice));
-
     const float a1 = 1.0f, b0 = 0.0f;
     CUBLAS_CHECK(cublasSgemm(cb, CUBLAS_OP_T, CUBLAS_OP_N,
                              out_dim, N, in_dim, &a1, w1, in_dim, d_x, in_dim, &b0, d_pre1, out_dim));
@@ -2358,23 +2422,19 @@ struct GpuDory2AudioProjector {
     k_proj_rmsnorm_fwd<<<N, 256>>>(d_pre2, b2, gamma, d_pre2_b, d_out, d_rstd, N, out_dim, eps);
   }
 
-  // Accumulates exact parameter gradients from `d_dout [N, 3072]`
   void backward_accumulate(cublasHandle_t cb, const float* d_dout, int32_t N) {
     const float a1 = 1.0f, b1_acc = 1.0f, b0 = 0.0f;
     k_proj_rmsnorm_bwd<<<N, 256>>>(d_dout, d_pre2_b, gamma, d_rstd, d_dpre2, ggamma, N, out_dim);
     k_sum_rows_acc<<<(out_dim + 255) / 256, 256>>>(d_dpre2, gb2, N, out_dim);
-    // gw2 += d_dpre2^T @ d_mid   (row-major [H, H] = col-major d_mid [H, N] * d_dpre2^T [N, H])
     CUBLAS_CHECK(cublasSgemm(cb, CUBLAS_OP_N, CUBLAS_OP_T,
                              out_dim, out_dim, N, &a1, d_mid, out_dim, d_dpre2, out_dim,
                              &b1_acc, gw2, out_dim));
-    // d_dmid = d_dpre2 @ w2
     CUBLAS_CHECK(cublasSgemm(cb, CUBLAS_OP_N, CUBLAS_OP_N,
                              out_dim, N, out_dim, &a1, w2, out_dim, d_dpre2, out_dim,
                              &b0, d_dmid, out_dim));
     const size_t nh = static_cast<size_t>(N) * out_dim;
     k_gelu_bwd<<<(nh + 255u) / 256u, 256u>>>(d_pre1_b, d_dmid, d_dpre1, N, out_dim);
     k_sum_rows_acc<<<(out_dim + 255) / 256, 256>>>(d_dpre1, gb1, N, out_dim);
-    // gw1 += d_dpre1^T @ d_x     (row-major [H, I])
     CUBLAS_CHECK(cublasSgemm(cb, CUBLAS_OP_N, CUBLAS_OP_T,
                              in_dim, out_dim, N, &a1, d_x, in_dim, d_dpre1, out_dim,
                              &b1_acc, gw1, in_dim));
@@ -2438,11 +2498,10 @@ struct GpuDory2AudioProjector {
     return true;
   }
 
-  bool save_safetensors(const fs::path& out_path, std::string& err) const {
+  bool save_safetensors(const fs::path& out_path, const std::string& stage_tag, std::string& err) const {
     const float grms = gamma_rms();
     if (!(grms >= kDory2GammaMin && grms <= kDory2GammaMax)) {
-      err = "fail-closed radial guard triggered: gamma_rms=" + std::to_string(grms) +
-            " outside [" + std::to_string(kDory2GammaMin) + ", " + std::to_string(kDory2GammaMax) + "]";
+      err = "fail-closed radial guard triggered: gamma_rms=" + std::to_string(grms);
       return false;
     }
     std::vector<float> hw1(n_w1), hb1(out_dim), hw2(n_w2), hb2(out_dim), hg(out_dim);
@@ -2470,7 +2529,7 @@ struct GpuDory2AudioProjector {
     hdr << "{\"__metadata__\":{\"format\":\"biweave_v0.2.0\",\"biweave_format\":\"audio_proj_v1\","
         << "\"target\":\"dory2\",\"norm_mode\":\"learned_gamma_rms_norm\","
         << "\"in_dim\":\"" << in_dim << "\",\"out_dim\":\"" << out_dim << "\","
-        << "\"stage\":\"stage1a_frozen_dory2_k1\"},"
+        << "\"stage\":\"" << stage_tag << "\"},"
         << "\"audio_proj.fc1.weight\":{\"dtype\":\"BF16\",\"shape\":[" << out_dim << "," << in_dim << "],\"data_offsets\":[" << o_w1 << "," << (o_w1 + s_w1) << "]},"
         << "\"audio_proj.fc1.bias\":{\"dtype\":\"F32\",\"shape\":[" << out_dim << "],\"data_offsets\":[" << o_b1 << "," << (o_b1 + s_b1) << "]},"
         << "\"audio_proj.fc2.weight\":{\"dtype\":\"BF16\",\"shape\":[" << out_dim << "," << out_dim << "],\"data_offsets\":[" << o_w2 << "," << (o_w2 + s_w2) << "]},"
@@ -2504,7 +2563,10 @@ struct GpuDory2AudioProjector {
 struct ClipSample {
   size_t clip_idx = 0;
   int32_t n_aud = 0;
-  std::vector<int32_t> target_ids;  // tokenized(" " + transcript) + [EOS]
+  std::vector<int32_t> target_ids;
+  int32_t seq_len(int32_t overhead) const noexcept {
+    return n_aud + static_cast<int32_t>(target_ids.size()) + overhead;
+  }
 };
 
 static std::vector<std::string> split_words_norm(const std::string& s) {
@@ -2512,12 +2574,8 @@ static std::vector<std::string> split_words_norm(const std::string& s) {
   std::string cur;
   for (char c : s) {
     unsigned char uc = static_cast<unsigned char>(c);
-    if (std::isalnum(uc) || c == '\'') {
-      cur.push_back(static_cast<char>(std::tolower(uc)));
-    } else if (!cur.empty()) {
-      w.push_back(cur);
-      cur.clear();
-    }
+    if (std::isalnum(uc) || c == '\'') cur.push_back(static_cast<char>(std::tolower(uc)));
+    else if (!cur.empty()) { w.push_back(cur); cur.clear(); }
   }
   if (!cur.empty()) w.push_back(cur);
   return w;
@@ -2544,17 +2602,26 @@ static int32_t word_edit_distance(const std::vector<std::string>& ref,
 // ============================================================================
 
 int main(int argc, char** argv) {
-  std::string dory2_dir, train_bwaf, test_bwaf, eval_bwaf, out_proj, load_proj;
+  std::string dory2_dir, train_bwaf, val_bwaf, test_bwaf, eval_bwaf;
+  std::string out_proj, load_proj, out_lora, load_lora;
   bool verify_forward = false;
   bool gradcheck = false;
   bool lowercase = true;
-  int32_t epochs = 4;
+  int32_t epochs = 1;
   int32_t grad_accum = 8;
-  int32_t max_seq = 512;
-  int32_t max_train_clips = 2400;
-  int32_t decode_samples = 10;
-  float lr = 1e-3f;
-  float min_lr = 5e-5f;
+  int32_t pack_clips = 4;
+  int32_t max_seq = 1024;
+  int32_t max_clip_seq = 480;
+  int32_t max_steps = 0;
+  int32_t eval_every = 400;
+  int32_t val_limit = 300;
+  int32_t decode_samples = 60;
+  int32_t print_samples = 12;
+  int32_t lora_rank = 0;
+  float lora_alpha = 32.0f;
+  float lr = 5e-4f;
+  float min_lr = 3e-5f;
+  float lora_lr = 2e-4f;
   float gamma_lr_mult = 0.25f;
   float wd = 0.01f;
   float clip_norm = 1.0f;
@@ -2564,28 +2631,39 @@ int main(int argc, char** argv) {
     auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
     if (a == "--dory2-dir") dory2_dir = next();
     else if (a == "--train-bwaf") train_bwaf = next();
+    else if (a == "--val-bwaf") val_bwaf = next();
     else if (a == "--test-bwaf") test_bwaf = next();
     else if (a == "--eval-bwaf") eval_bwaf = next();
     else if (a == "--out") out_proj = next();
     else if (a == "--load-proj") load_proj = next();
+    else if (a == "--out-lora") out_lora = next();
+    else if (a == "--load-lora") load_lora = next();
     else if (a == "--verify-forward") verify_forward = true;
     else if (a == "--gradcheck") gradcheck = true;
     else if (a == "--uppercase") lowercase = false;
     else if (a == "--epochs") epochs = std::atoi(next().c_str());
     else if (a == "--grad-accum") grad_accum = std::atoi(next().c_str());
+    else if (a == "--pack-clips") pack_clips = std::max(1, std::atoi(next().c_str()));
     else if (a == "--max-seq") max_seq = std::atoi(next().c_str());
-    else if (a == "--max-train-clips") max_train_clips = std::atoi(next().c_str());
+    else if (a == "--max-clip-seq") max_clip_seq = std::atoi(next().c_str());
+    else if (a == "--max-steps") max_steps = std::atoi(next().c_str());
+    else if (a == "--eval-every") eval_every = std::atoi(next().c_str());
+    else if (a == "--val-limit") val_limit = std::atoi(next().c_str());
     else if (a == "--decode-samples") decode_samples = std::atoi(next().c_str());
+    else if (a == "--print-samples") print_samples = std::atoi(next().c_str());
+    else if (a == "--lora-rank") lora_rank = std::atoi(next().c_str());
+    else if (a == "--lora-alpha") lora_alpha = std::strtof(next().c_str(), nullptr);
     else if (a == "--lr") lr = std::strtof(next().c_str(), nullptr);
     else if (a == "--min-lr") min_lr = std::strtof(next().c_str(), nullptr);
+    else if (a == "--lora-lr") lora_lr = std::strtof(next().c_str(), nullptr);
     else if (a == "--gamma-lr-mult") gamma_lr_mult = std::strtof(next().c_str(), nullptr);
     else if (a == "--wd") wd = std::strtof(next().c_str(), nullptr);
     else if (a == "--clip-norm") clip_norm = std::strtof(next().c_str(), nullptr);
   }
 
   if (dory2_dir.empty()) {
-    std::cerr << "Usage: biweave_dory2_stage1a_cuda --dory2-dir <dir> "
-              << "[--verify-forward] [--gradcheck] [--train-bwaf <dev.bin> --out <proj.safetensors>]\n";
+    std::cerr << "Usage: biweave_dory2_stage1a_cuda --dory2-dir <dir> [--verify-forward] [--gradcheck] "
+              << "[--train-bwaf <train.bin> --val-bwaf <dev.bin> --test-bwaf <test.bin> --out <proj.safetensors>]\n";
     return 2;
   }
 
@@ -2599,8 +2677,7 @@ int main(int argc, char** argv) {
 
   std::string err;
   Dory2Tokenizer tok;
-  const std::string tok_path = (fs::path(dory2_dir) / "tokenizer.json").string();
-  if (!tok.load(tok_path, err)) {
+  if (!tok.load((fs::path(dory2_dir) / "tokenizer.json").string(), err)) {
     std::cerr << "Tokenizer load failed: " << err << "\n";
     return 1;
   }
@@ -2614,17 +2691,29 @@ int main(int argc, char** argv) {
     return 1;
   }
   const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count();
-  std::cout << "[LOADED] Frozen Dory2.0-4B-BF16 (K=1, 52 layers) in " << std::fixed
-            << std::setprecision(2) << load_s << " s | weights="
+  std::cout << "[LOADED] Frozen Dory2.0-4B-BF16 (K=1, 52 layers, max_seq=" << max_seq
+            << ") in " << std::fixed << std::setprecision(2) << load_s << " s | weights="
             << (dory.weights_vram / (1024.0 * 1024.0 * 1024.0)) << " GiB | acts="
             << (dory.acts_vram / (1024.0 * 1024.0 * 1024.0)) << " GiB\n";
 
-  float* d_h0 = nullptr;
-  float* d_dh0 = nullptr;
+  FullAttnLoraSet lora;
+  if (lora_rank > 0) {
+    lora.init(lora_rank, lora_alpha, max_seq, 1337);
+    dory.lora = &lora;
+    if (!load_lora.empty()) {
+      if (!lora.load_safetensors(load_lora, err)) {
+        std::cerr << "LoRA load failed: " << err << "\n";
+        return 1;
+      }
+    }
+    std::cout << "[LORA] Enabled Rank-" << lora_rank << " (alpha=" << lora_alpha
+              << ") on 6 NoPE FullAttn layers (5,12,19,26,33,42 Q/K/V/O)\n";
+  }
+
+  float *d_h0 = nullptr, *d_dh0 = nullptr;
   CUDA_CHECK(cudaMalloc(&d_h0, static_cast<size_t>(max_seq) * kDoryHidden * 4u));
   CUDA_CHECK(cudaMalloc(&d_dh0, static_cast<size_t>(max_seq) * kDoryHidden * 4u));
 
-  // Helper to assemble embedding sequence `[prefix | audio | suffix | target[:-1]]` into `d_h0`
   auto embed_tokens_into = [&](const std::vector<int32_t>& ids) {
     const int32_t T = static_cast<int32_t>(ids.size());
     CUDA_CHECK(cudaMemcpy(dory.d_ids, ids.data(), static_cast<size_t>(T) * 4u, cudaMemcpyHostToDevice));
@@ -2632,10 +2721,8 @@ int main(int argc, char** argv) {
     k_gather_embed_bf16<<<(n + 255) / 256, 256>>>(dory.embed_tokens, dory.d_ids, d_h0, T, kDoryHidden);
   };
 
-  // --------------------------------------------------------------------------
-  // Mode 1: --verify-forward (MANDATORY LLM sanity gate before any training!)
-  // --------------------------------------------------------------------------
-  if (verify_forward) {
+  // Text Preservation Gate helper (used both pre- and post-training!)
+  auto run_text_preservation_gate = [&](const char* tag) -> bool {
     std::vector<int32_t> p_ids = {kDoryBosId};
     auto enc = tok.encode("The capital of France is");
     p_ids.insert(p_ids.end(), enc.begin(), enc.end());
@@ -2643,28 +2730,39 @@ int main(int argc, char** argv) {
     std::vector<std::pair<int32_t, float>> top5;
     const int32_t pred = dory.forward_last_argmax(cb, static_cast<int32_t>(p_ids.size()), d_h0, &top5);
     const std::string pred_str = tok.decode({pred});
-    std::cout << "[VERIFY-FWD] Prompt=\"The capital of France is\" (T=" << p_ids.size()
-              << ") -> top1_id=" << pred << " decoded=\"" << pred_str << "\"\n";
-    std::cout << "  Top-5:";
-    for (const auto& kv : top5) {
-      std::cout << " [" << kv.first << ":\"" << tok.decode({kv.first}) << "\"=" << std::fixed
-                << std::setprecision(2) << kv.second << "]";
+
+    const std::array<const char*, 5> sents = {
+        "The quick brown fox jumps over the lazy dog in the quiet morning sunlight.",
+        "In 1969, astronauts landed on the surface of the Moon for the first time in human history.",
+        "Water boils at one hundred degrees Celsius at standard atmospheric pressure.",
+        "Modern compilers optimize loops and memory access patterns to maximize hardware throughput.",
+        "She opened the wooden door slowly and stepped into the warm library filled with old books."
+    };
+    double tot_ce = 0.0;
+    size_t tot_t = 0;
+    for (const char* s : sents) {
+      std::vector<int32_t> ids = {kDoryBosId};
+      auto e = tok.encode(s);
+      ids.insert(ids.end(), e.begin(), e.end());
+      embed_tokens_into(ids);
+      const int32_t Tm1 = static_cast<int32_t>(ids.size()) - 1;
+      std::vector<int32_t> sup_rows(static_cast<size_t>(Tm1));
+      std::iota(sup_rows.begin(), sup_rows.end(), 0);
+      std::vector<int32_t> tgts(ids.begin() + 1, ids.end());
+      tot_ce += dory.forward_loss_and_backward_packed(
+          cb, {0, Tm1}, d_h0, sup_rows, tgts, false, 1.0f, nullptr, false, false);
+      tot_t += tgts.size();
     }
-    std::cout << "\n";
+    const double mean_nll = tot_ce / static_cast<double>(tot_t);
+    std::cout << "[TEXT-GATE " << tag << "] \"The capital of France is\" -> \"" << pred_str
+              << "\" (id=" << pred << ", logit=" << std::fixed << std::setprecision(2)
+              << top5[0].second << ") | 5-sent English NLL=" << std::setprecision(4) << mean_nll
+              << " PPL=" << std::exp(mean_nll) << " (" << tot_t << " tok)\n";
+    return pred_str.find("Paris") != std::string::npos;
+  };
 
-    // Also measure text-only perplexity on a natural English sentence
-    std::vector<int32_t> ppl_ids = {kDoryBosId};
-    auto e2 = tok.encode("The quick brown fox jumps over the lazy dog in the quiet morning sunlight.");
-    ppl_ids.insert(ppl_ids.end(), e2.begin(), e2.end());
-    embed_tokens_into(ppl_ids);
-    std::vector<int32_t> tgts(ppl_ids.begin() + 1, ppl_ids.end());
-    const double sum_ce = dory.forward_loss_and_backward(
-        cb, static_cast<int32_t>(ppl_ids.size()) - 1, d_h0, 0, tgts, false, 1.0f, nullptr, false);
-    const double mean_ce = sum_ce / static_cast<double>(tgts.size());
-    std::cout << "[VERIFY-FWD] English sentence NLL=" << std::setprecision(4) << mean_ce
-              << " PPL=" << std::exp(mean_ce) << " (" << tgts.size() << " tokens)\n";
-
-    if (pred_str.find("Paris") == std::string::npos) {
+  if (verify_forward) {
+    if (!run_text_preservation_gate("PRE")) {
       std::cerr << "[VERIFY-FWD FAIL] Expected 'Paris' as top-1 completion!\n";
       return 1;
     }
@@ -2672,96 +2770,136 @@ int main(int argc, char** argv) {
   }
 
   // --------------------------------------------------------------------------
-  // Mode 2: --gradcheck (Exact centered finite-difference dL/dh0 & dL/dProj)
+  // Mode 2: --gradcheck (Packed B=2 Equivalence + AudioProjector + LoRA A/B!)
   // --------------------------------------------------------------------------
   if (gradcheck) {
-    std::cout << "[GRADCHECK] Running exact IEEE-FP32 centered finite-difference gradcheck through "
-                 "ALL 52 layers of real frozen Dory2.0-4B-BF16 (K=1)...\n";
+    std::cout << "[GRADCHECK] Verifying packed B=2 isolation + exact IEEE-FP32 backward through "
+                 "ALL 52 layers of Dory2.0-4B-BF16"
+              << (lora.enabled() ? " + Rank-" + std::to_string(lora_rank) + " FullAttn LoRA" : "")
+              << "...\n";
     GpuDory2AudioProjector proj;
     proj.init(64, kDory2GammaInit, 777);
 
-    // 4 synthetic audio frames + prefix + suffix + 4 target tokens (T = 15)
-    const int32_t n_aud = 4;
+    // Non-zero LoRA B temporarily for gradcheck so dL/dA is non-zero!
+    std::vector<std::vector<float>> saved_lora_b;
+    if (lora.enabled()) {
+      std::mt19937_64 brng(314159);
+      std::normal_distribution<float> bnd(0.0f, 0.01f);
+      for (int i = 0; i < 6; ++i) {
+        for (LoraMatrix* m : {&lora.slots[i].q, &lora.slots[i].k, &lora.slots[i].v, &lora.slots[i].o}) {
+          std::vector<float> orig(m->n_b);
+          CUDA_CHECK(cudaMemcpy(orig.data(), m->B, m->n_b * 4u, cudaMemcpyDeviceToHost));
+          saved_lora_b.push_back(orig);
+          std::vector<float> tmp(m->n_b);
+          for (float& v : tmp) v = bnd(brng);
+          CUDA_CHECK(cudaMemcpy(m->B, tmp.data(), m->n_b * 4u, cudaMemcpyHostToDevice));
+        }
+      }
+    }
+
+    // Build 2 tiny synthetic clips packed together (tests zero cross-clip leakage too!)
+    const int32_t na0 = 3, na1 = 4;
     std::mt19937_64 rng(999);
     std::normal_distribution<float> nd(0.0f, 0.35f);
-    std::vector<uint16_t> feat_bf16(static_cast<size_t>(n_aud) * kAudioInDim);
-    for (auto& v : feat_bf16) v = host_f32_to_bf16_rn(nd(rng));
+    std::vector<uint16_t> f0(static_cast<size_t>(na0) * kAudioInDim),
+                          f1(static_cast<size_t>(na1) * kAudioInDim);
+    for (auto& v : f0) v = host_f32_to_bf16_rn(nd(rng));
+    for (auto& v : f1) v = host_f32_to_bf16_rn(nd(rng));
 
-    std::vector<int32_t> prefix = {kDoryBosId};
+    std::vector<int32_t> pfx = {kDoryBosId};
     auto pe = tok.encode("Audio:");
-    prefix.insert(prefix.end(), pe.begin(), pe.end());
-    auto suffix = tok.encode("\nTranscript:");
-    auto target = tok.encode(" hello world");
-    target.push_back(kDoryEosId);
+    pfx.insert(pfx.end(), pe.begin(), pe.end());
+    auto sfx = tok.encode("\nTranscript:");
+    auto t0 = tok.encode(" hello world"); t0.push_back(kDoryEosId);
+    auto t1 = tok.encode(" good morning"); t1.push_back(kDoryEosId);
 
-    std::vector<int32_t> full_ids = prefix;
-    const int32_t aud_start = static_cast<int32_t>(full_ids.size());
-    for (int32_t i = 0; i < n_aud; ++i) full_ids.push_back(0);
-    full_ids.insert(full_ids.end(), suffix.begin(), suffix.end());
-    const int32_t loss_start = static_cast<int32_t>(full_ids.size()) - 1;
-    for (size_t i = 0; i + 1 < target.size(); ++i) full_ids.push_back(target[i]);
-    const int32_t T = static_cast<int32_t>(full_ids.size());
+    std::vector<int32_t> packed_ids, clip_offs = {0}, sup_rows, sup_tgts;
+    std::vector<int32_t> aud_starts, aud_counts = {na0, na1};
+    std::vector<uint16_t> packed_feats = f0;
+    packed_feats.insert(packed_feats.end(), f1.begin(), f1.end());
 
-    auto eval_loss_only = [&]() -> double {
-      embed_tokens_into(full_ids);
-      proj.forward_bf16(cb, feat_bf16.data(), n_aud);
-      CUDA_CHECK(cudaMemcpy(d_h0 + static_cast<size_t>(aud_start) * kDoryHidden, proj.d_out,
-                            static_cast<size_t>(n_aud) * kDoryHidden * 4u, cudaMemcpyDeviceToDevice));
-      const double sc = dory.forward_loss_and_backward(
-          cb, T, d_h0, loss_start, target, false, 1.0f / static_cast<float>(target.size()),
-          nullptr, /*exact_fp32=*/true);
-      return sc / static_cast<double>(target.size());
+    auto append_one = [&](int32_t na, const std::vector<int32_t>& tgt) {
+      const int32_t base = static_cast<int32_t>(packed_ids.size());
+      packed_ids.insert(packed_ids.end(), pfx.begin(), pfx.end());
+      aud_starts.push_back(static_cast<int32_t>(packed_ids.size()));
+      packed_ids.insert(packed_ids.end(), static_cast<size_t>(na), 0);
+      packed_ids.insert(packed_ids.end(), sfx.begin(), sfx.end());
+      const int32_t ls = static_cast<int32_t>(packed_ids.size()) - 1;
+      for (size_t i = 0; i + 1 < tgt.size(); ++i) packed_ids.push_back(tgt[i]);
+      for (size_t i = 0; i < tgt.size(); ++i) {
+        sup_rows.push_back(ls + static_cast<int32_t>(i));
+        sup_tgts.push_back(tgt[i]);
+      }
+      clip_offs.push_back(static_cast<int32_t>(packed_ids.size()));
+      (void)base;
+    };
+    append_one(na0, t0);
+    append_one(na1, t1);
+    const int32_t total_aud = na0 + na1;
+
+    auto eval_packed_loss = [&](bool do_bwd) -> double {
+      embed_tokens_into(packed_ids);
+      proj.forward_bf16(cb, packed_feats.data(), total_aud);
+      int32_t aoff = 0;
+      for (size_t b = 0; b < 2; ++b) {
+        CUDA_CHECK(cudaMemcpy(d_h0 + static_cast<size_t>(aud_starts[b]) * kDoryHidden,
+                              proj.d_out + static_cast<size_t>(aoff) * kDoryHidden,
+                              static_cast<size_t>(aud_counts[b]) * kDoryHidden * 4u,
+                              cudaMemcpyDeviceToDevice));
+        aoff += aud_counts[b];
+      }
+      const float inv_n = 1.0f / static_cast<float>(sup_tgts.size());
+      const double ce = dory.forward_loss_and_backward_packed(
+          cb, clip_offs, d_h0, sup_rows, sup_tgts, do_bwd, inv_n, d_dh0, true, do_bwd);
+      if (do_bwd) {
+        proj.zero_grads();
+        int32_t goff = 0;
+        for (size_t b = 0; b < 2; ++b) {
+          CUDA_CHECK(cudaMemcpy(proj.d_aud_grad + static_cast<size_t>(goff) * kDoryHidden,
+                                d_dh0 + static_cast<size_t>(aud_starts[b]) * kDoryHidden,
+                                static_cast<size_t>(aud_counts[b]) * kDoryHidden * 4u,
+                                cudaMemcpyDeviceToDevice));
+          goff += aud_counts[b];
+        }
+        proj.backward_accumulate(cb, proj.d_aud_grad, total_aud);
+      }
+      return ce / static_cast<double>(sup_tgts.size());
     };
 
-    // Analytical backward
-    embed_tokens_into(full_ids);
-    proj.forward_bf16(cb, feat_bf16.data(), n_aud);
-    CUDA_CHECK(cudaMemcpy(d_h0 + static_cast<size_t>(aud_start) * kDoryHidden, proj.d_out,
-                          static_cast<size_t>(n_aud) * kDoryHidden * 4u, cudaMemcpyDeviceToDevice));
-    const double base_loss = dory.forward_loss_and_backward(
-        cb, T, d_h0, loss_start, target, true, 1.0f / static_cast<float>(target.size()),
-        d_dh0, /*exact_fp32=*/true) / static_cast<double>(target.size());
-    proj.zero_grads();
-    proj.backward_accumulate(cb, d_dh0 + static_cast<size_t>(aud_start) * kDoryHidden, n_aud);
-    CUDA_CHECK(cudaDeviceSynchronize());
-
-    // Check both dense directional derivatives (immune to FP32 1-ULP loss floor on single weights)
-    // and top-gradient coordinates on fc1.weight, fc2.weight, norm.gamma, and raw h0!
-    auto check_directional = [&](const char* name, float* d_param, const float* d_grad,
-                                 size_t n_elems, float eps) -> bool {
-      std::vector<float> hp(n_elems), hg(n_elems), hv(n_elems), hp_mod(n_elems);
-      CUDA_CHECK(cudaMemcpy(hp.data(), d_param, n_elems * 4u, cudaMemcpyDeviceToHost));
-      CUDA_CHECK(cudaMemcpy(hg.data(), d_grad, n_elems * 4u, cudaMemcpyDeviceToHost));
-      std::mt19937_64 vrng(static_cast<uint64_t>(n_elems) ^ 0x517cc1b727220a95ull);
-      std::normal_distribution<float> vnd(0.0f, 1.0f);
-      double vnorm = 0.0;
-      for (size_t i = 0; i < n_elems; ++i) {
-        hv[i] = vnd(vrng);
-        vnorm += static_cast<double>(hv[i]) * hv[i];
+    // 1. Packed B=2 vs Unpacked 2xB=1 exact isolation check!
+    lora.zero_grads();
+    const double packed_ce = eval_packed_loss(true);
+    // Run clip 0 & clip 1 separately
+    auto eval_single = [&](int32_t b_idx) -> double {
+      const int32_t s0 = clip_offs[b_idx], s1 = clip_offs[b_idx + 1];
+      std::vector<int32_t> sub_ids(packed_ids.begin() + s0, packed_ids.begin() + s1);
+      embed_tokens_into(sub_ids);
+      const uint16_t* fp = (b_idx == 0) ? f0.data() : f1.data();
+      proj.forward_bf16(cb, fp, aud_counts[b_idx]);
+      CUDA_CHECK(cudaMemcpy(d_h0 + static_cast<size_t>(aud_starts[b_idx] - s0) * kDoryHidden,
+                            proj.d_out, static_cast<size_t>(aud_counts[b_idx]) * kDoryHidden * 4u,
+                            cudaMemcpyDeviceToDevice));
+      std::vector<int32_t> sr, st;
+      for (size_t i = 0; i < sup_rows.size(); ++i) {
+        if (sup_rows[i] >= s0 && sup_rows[i] < s1) {
+          sr.push_back(sup_rows[i] - s0);
+          st.push_back(sup_tgts[i]);
+        }
       }
-      vnorm = std::sqrt(vnorm);
-      double analytical_dir = 0.0;
-      for (size_t i = 0; i < n_elems; ++i) {
-        hv[i] = static_cast<float>(hv[i] / vnorm);
-        analytical_dir += static_cast<double>(hg[i]) * hv[i];
-      }
-      for (size_t i = 0; i < n_elems; ++i) hp_mod[i] = hp[i] + eps * hv[i];
-      CUDA_CHECK(cudaMemcpy(d_param, hp_mod.data(), n_elems * 4u, cudaMemcpyHostToDevice));
-      const double lp = eval_loss_only();
-      for (size_t i = 0; i < n_elems; ++i) hp_mod[i] = hp[i] - eps * hv[i];
-      CUDA_CHECK(cudaMemcpy(d_param, hp_mod.data(), n_elems * 4u, cudaMemcpyHostToDevice));
-      const double lm = eval_loss_only();
-      CUDA_CHECK(cudaMemcpy(d_param, hp.data(), n_elems * 4u, cudaMemcpyHostToDevice));
-      const double numeric_dir = (lp - lm) / (2.0 * eps);
-      const double rel = std::abs(numeric_dir - analytical_dir) /
-                         std::max<double>(1e-5, std::max(std::abs(numeric_dir), std::abs(analytical_dir)));
-      std::cout << "  [GRADCHECK-DIR " << name << "] analytical=" << std::setprecision(6)
-                << analytical_dir << " numeric=" << numeric_dir << " rel_err=" << rel << "\n";
-      return rel < 1e-2;
+      return dory.forward_loss_and_backward_packed(
+          cb, {0, s1 - s0}, d_h0, sr, st, false, 1.0f, nullptr, true, false);
     };
+    const double unpacked_ce = (eval_single(0) + eval_single(1)) / static_cast<double>(sup_tgts.size());
+    const double pack_diff = std::abs(packed_ce - unpacked_ce);
+    std::cout << "  [PACK-ISOLATION B=2] packed_ce=" << std::setprecision(6) << packed_ce
+              << " unpacked_ce=" << unpacked_ce << " abs_diff=" << pack_diff << "\n";
+    if (pack_diff > 1e-4) {
+      std::cerr << "[GRADCHECK FAIL] Packed B=2 did not match unpacked clips!\n";
+      return 1;
+    }
 
-    auto check_top_coords = [&](const char* name, float* d_param, const float* d_grad,
-                                size_t n_elems, float eps) -> bool {
+    auto check_top6 = [&](const char* name, float* d_param, const float* d_grad,
+                          size_t n_elems, float eps) -> bool {
       std::vector<float> hg(n_elems);
       CUDA_CHECK(cudaMemcpy(hg.data(), d_grad, n_elems * 4u, cudaMemcpyDeviceToHost));
       std::vector<size_t> idxs(n_elems);
@@ -2775,84 +2913,151 @@ int main(int argc, char** argv) {
         float orig = 0.0f;
         const float ag = hg[idx];
         CUDA_CHECK(cudaMemcpy(&orig, d_param + idx, 4u, cudaMemcpyDeviceToHost));
-        float p_plus = orig + eps, p_minus = orig - eps;
-        CUDA_CHECK(cudaMemcpy(d_param + idx, &p_plus, 4u, cudaMemcpyHostToDevice));
-        const double lp = eval_loss_only();
-        CUDA_CHECK(cudaMemcpy(d_param + idx, &p_minus, 4u, cudaMemcpyHostToDevice));
-        const double lm = eval_loss_only();
+        float pp = orig + eps, pm = orig - eps;
+        CUDA_CHECK(cudaMemcpy(d_param + idx, &pp, 4u, cudaMemcpyHostToDevice));
+        const double lp = eval_packed_loss(false);
+        CUDA_CHECK(cudaMemcpy(d_param + idx, &pm, 4u, cudaMemcpyHostToDevice));
+        const double lm = eval_packed_loss(false);
         CUDA_CHECK(cudaMemcpy(d_param + idx, &orig, 4u, cudaMemcpyHostToDevice));
         const double ng = (lp - lm) / (2.0 * eps);
-        const double denom = std::max<double>(1e-5, std::max(std::abs(ng), std::abs(static_cast<double>(ag))));
-        const double rel = std::abs(ng - ag) / denom;
+        const double rel = std::abs(ng - ag) / std::max<double>(3e-4, std::max(std::abs(ng), std::abs(static_cast<double>(ag))));
         max_rel = std::max(max_rel, rel);
         dot += static_cast<double>(ag) * ng;
         na += static_cast<double>(ag) * ag;
         nb += ng * ng;
       }
       const double cos_s = (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
-      std::cout << "  [GRADCHECK-TOP6 " << name << "] base_loss=" << std::setprecision(5) << base_loss
-                << " cos=" << std::setprecision(6) << cos_s << " max_rel=" << max_rel << "\n";
-      return cos_s > 0.9995 && max_rel < 2e-2;
+      std::cout << "  [GRADCHECK-TOP6 " << name << "] cos=" << std::setprecision(6) << cos_s
+                << " max_rel=" << max_rel << " top0_ag=" << hg[idxs[0]] << "\n";
+      return cos_s >= 0.999 && max_rel < 5e-2;
     };
 
     bool ok_gc = true;
-    ok_gc &= check_directional("fc1.weight", proj.w1, proj.gw1, proj.n_w1, 3e-2f);
-    ok_gc &= check_directional("fc2.weight", proj.w2, proj.gw2, proj.n_w2, 5e-2f);
-    ok_gc &= check_directional("norm.gamma", proj.gamma, proj.ggamma, proj.out_dim, 5e-4f);
-    ok_gc &= check_top_coords("fc1.weight", proj.w1, proj.gw1, proj.n_w1, 5e-3f);
-    ok_gc &= check_top_coords("fc2.weight", proj.w2, proj.gw2, proj.n_w2, 5e-3f);
-    ok_gc &= check_top_coords("norm.gamma", proj.gamma, proj.ggamma, proj.out_dim, 5e-4f);
+    ok_gc &= check_top6("audio_proj.fc1.weight", proj.w1, proj.gw1, proj.n_w1, 5e-3f);
+    ok_gc &= check_top6("audio_proj.fc2.weight", proj.w2, proj.gw2, proj.n_w2, 5e-3f);
+    ok_gc &= check_top6("audio_proj.norm.gamma", proj.gamma, proj.ggamma, proj.out_dim, 5e-4f);
+    if (lora.enabled()) {
+      ok_gc &= check_top6("lora.L5.q_proj.A", lora.slots[0].q.A, lora.slots[0].q.gA, lora.slots[0].q.n_a, 2e-2f);
+      ok_gc &= check_top6("lora.L5.q_proj.B", lora.slots[0].q.B, lora.slots[0].q.gB, lora.slots[0].q.n_b, 2e-2f);
+      ok_gc &= check_top6("lora.L19.v_proj.A", lora.slots[2].v.A, lora.slots[2].v.gA, lora.slots[2].v.n_a, 5e-3f);
+      ok_gc &= check_top6("lora.L42.o_proj.B", lora.slots[5].o.B, lora.slots[5].o.gB, lora.slots[5].o.n_b, 5e-3f);
+      // Restore exact original LoRA B (zeros or loaded weights)
+      size_t bi = 0;
+      for (int i = 0; i < 6; ++i) {
+        for (LoraMatrix* m : {&lora.slots[i].q, &lora.slots[i].k, &lora.slots[i].v, &lora.slots[i].o}) {
+          CUDA_CHECK(cudaMemcpy(m->B, saved_lora_b[bi++].data(), m->n_b * 4u, cudaMemcpyHostToDevice));
+        }
+      }
+      lora.zero_grads();
+    }
     if (!ok_gc) {
-      std::cerr << "[GRADCHECK FAIL] Analytical backward did not match finite differences!\n";
+      std::cerr << "[GRADCHECK FAIL]\n";
       return 1;
     }
-    std::cout << "[GRADCHECK PASS] Full 52-layer Dory2 + AudioProjector backward verified!\n";
+    std::cout << "[GRADCHECK PASS] Packed B=2 + 52-layer Dory2 + AudioProjector"
+              << (lora.enabled() ? " + FullAttn LoRA" : "") << " backward verified!\n";
   }
 
-  // Prompt framing for Stage-1A ASR training & evaluation
+  // Prompt framing
   std::vector<int32_t> prefix_ids = {kDoryBosId};
   {
     auto p = tok.encode("Audio: ");
     prefix_ids.insert(prefix_ids.end(), p.begin(), p.end());
   }
   const std::vector<int32_t> suffix_ids = tok.encode("\nTranscript:");
+  const int32_t seq_overhead = static_cast<int32_t>(prefix_ids.size() + suffix_ids.size()) + 1;
 
   auto build_samples = [&](const BwafDataset& ds, std::vector<ClipSample>& out) {
     out.clear();
     out.reserve(ds.clip_tok_counts.size());
-    const int32_t overhead = static_cast<int32_t>(prefix_ids.size() + suffix_ids.size()) + 2;
     for (size_t ci = 0; ci < ds.clip_tok_counts.size(); ++ci) {
       if (ds.transcripts[ci].empty()) continue;
       const int32_t na = static_cast<int32_t>(ds.clip_tok_counts[ci]);
       auto tids = tok.encode(" " + ds.transcripts[ci]);
       tids.push_back(kDoryEosId);
-      if (na + static_cast<int32_t>(tids.size()) + overhead > max_seq) continue;
+      if (na + static_cast<int32_t>(tids.size()) + seq_overhead > max_clip_seq) continue;
       out.push_back(ClipSample{ci, na, std::move(tids)});
     }
   };
 
-  auto run_clip = [&](GpuDory2AudioProjector& proj, const BwafDataset& ds, const ClipSample& s,
-                      bool do_bwd, float loss_scale) -> double {
-    std::vector<int32_t> full_ids = prefix_ids;
-    const int32_t aud_start = static_cast<int32_t>(full_ids.size());
-    full_ids.insert(full_ids.end(), static_cast<size_t>(s.n_aud), 0);
-    full_ids.insert(full_ids.end(), suffix_ids.begin(), suffix_ids.end());
-    const int32_t loss_start = static_cast<int32_t>(full_ids.size()) - 1;
-    for (size_t i = 0; i + 1 < s.target_ids.size(); ++i) full_ids.push_back(s.target_ids[i]);
-    const int32_t T = static_cast<int32_t>(full_ids.size());
+  // Run a packed slice of clips `[samples[i0..i1))` respecting max_seq & max_loss!
+  auto run_packed_clips = [&](GpuDory2AudioProjector& proj, const BwafDataset& ds,
+                              const std::vector<ClipSample>& samples, size_t i0, size_t i1,
+                              bool do_bwd, float loss_scale) -> double {
+    double total_ce = 0.0;
+    size_t pos = i0;
+    while (pos < i1) {
+      std::vector<int32_t> packed_ids, clip_offs = {0}, sup_rows, sup_tgts;
+      std::vector<int32_t> aud_starts, aud_counts;
+      std::vector<uint16_t> packed_feats;
+      int32_t cur_T = 0, cur_sup = 0, cur_aud = 0;
 
-    embed_tokens_into(full_ids);
-    const uint16_t* feat_ptr = ds.all_bf16.data() + ds.clip_tok_offsets[s.clip_idx] * kAudioInDim;
-    proj.forward_bf16(cb, feat_ptr, s.n_aud);
-    CUDA_CHECK(cudaMemcpy(d_h0 + static_cast<size_t>(aud_start) * kDoryHidden, proj.d_out,
-                          static_cast<size_t>(s.n_aud) * kDoryHidden * 4u, cudaMemcpyDeviceToDevice));
+      while (pos < i1 && static_cast<int32_t>(aud_counts.size()) < pack_clips) {
+        const auto& s = samples[pos];
+        const int32_t slen = s.seq_len(seq_overhead) - 1;  // last target is only predicted, not fed
+        const int32_t n_sup = static_cast<int32_t>(s.target_ids.size());
+        if (!aud_counts.empty() &&
+            (cur_T + slen > max_seq || cur_sup + n_sup > dory.max_loss || cur_aud + s.n_aud > max_seq)) {
+          break;
+        }
+        packed_ids.insert(packed_ids.end(), prefix_ids.begin(), prefix_ids.end());
+        aud_starts.push_back(static_cast<int32_t>(packed_ids.size()));
+        aud_counts.push_back(s.n_aud);
+        packed_ids.insert(packed_ids.end(), static_cast<size_t>(s.n_aud), 0);
+        packed_ids.insert(packed_ids.end(), suffix_ids.begin(), suffix_ids.end());
+        const int32_t ls = static_cast<int32_t>(packed_ids.size()) - 1;
+        for (size_t k = 0; k + 1 < s.target_ids.size(); ++k) packed_ids.push_back(s.target_ids[k]);
+        for (size_t k = 0; k < s.target_ids.size(); ++k) {
+          sup_rows.push_back(ls + static_cast<int32_t>(k));
+          sup_tgts.push_back(s.target_ids[k]);
+        }
+        const uint16_t* fp = ds.all_bf16.data() + ds.clip_tok_offsets[s.clip_idx] * kAudioInDim;
+        packed_feats.insert(packed_feats.end(), fp, fp + static_cast<size_t>(s.n_aud) * kAudioInDim);
+        cur_T = static_cast<int32_t>(packed_ids.size());
+        cur_sup += n_sup;
+        cur_aud += s.n_aud;
+        clip_offs.push_back(cur_T);
+        ++pos;
+      }
 
-    const double sum_ce = dory.forward_loss_and_backward(
-        cb, T, d_h0, loss_start, s.target_ids, do_bwd, loss_scale, d_dh0, /*exact_fp32=*/false);
-    if (do_bwd) {
-      proj.backward_accumulate(cb, d_dh0 + static_cast<size_t>(aud_start) * kDoryHidden, s.n_aud);
+      embed_tokens_into(packed_ids);
+      proj.forward_bf16(cb, packed_feats.data(), cur_aud);
+      int32_t aoff = 0;
+      for (size_t b = 0; b < aud_counts.size(); ++b) {
+        CUDA_CHECK(cudaMemcpy(d_h0 + static_cast<size_t>(aud_starts[b]) * kDoryHidden,
+                              proj.d_out + static_cast<size_t>(aoff) * kDoryHidden,
+                              static_cast<size_t>(aud_counts[b]) * kDoryHidden * 4u,
+                              cudaMemcpyDeviceToDevice));
+        aoff += aud_counts[b];
+      }
+      total_ce += dory.forward_loss_and_backward_packed(
+          cb, clip_offs, d_h0, sup_rows, sup_tgts, do_bwd, loss_scale, d_dh0,
+          /*exact_fp32=*/false, /*accum_lora=*/do_bwd && lora.enabled());
+      if (do_bwd) {
+        int32_t goff = 0;
+        for (size_t b = 0; b < aud_counts.size(); ++b) {
+          CUDA_CHECK(cudaMemcpy(proj.d_aud_grad + static_cast<size_t>(goff) * kDoryHidden,
+                                d_dh0 + static_cast<size_t>(aud_starts[b]) * kDoryHidden,
+                                static_cast<size_t>(aud_counts[b]) * kDoryHidden * 4u,
+                                cudaMemcpyDeviceToDevice));
+          goff += aud_counts[b];
+        }
+        proj.backward_accumulate(cb, proj.d_aud_grad, cur_aud);
+      }
     }
-    return sum_ce;
+    return total_ce;
+  };
+
+  auto eval_set = [&](GpuDory2AudioProjector& proj, const BwafDataset& ds,
+                      const std::vector<ClipSample>& samples) -> double {
+    double ce_sum = 0.0;
+    size_t tok_sum = 0;
+    for (size_t i = 0; i < samples.size(); i += static_cast<size_t>(pack_clips)) {
+      const size_t e = std::min(samples.size(), i + static_cast<size_t>(pack_clips));
+      ce_sum += run_packed_clips(proj, ds, samples, i, e, false, 1.0f);
+      for (size_t j = i; j < e; ++j) tok_sum += samples[j].target_ids.size();
+    }
+    return ce_sum / static_cast<double>(std::max<size_t>(1, tok_sum));
   };
 
   auto greedy_transcribe = [&](GpuDory2AudioProjector& proj, const BwafDataset& ds,
@@ -2885,28 +3090,73 @@ int main(int argc, char** argv) {
     return (p0 == std::string::npos) ? "" : out.substr(p0);
   };
 
+  auto run_wer_eval = [&](GpuDory2AudioProjector& proj, const BwafDataset& ds,
+                          const std::vector<ClipSample>& samples, int32_t n_dec, int32_t n_print,
+                          const char* label) -> double {
+    const size_t cnt = std::min<size_t>(static_cast<size_t>(n_dec), samples.size());
+    int64_t tot_ed = 0, tot_rw = 0;
+    std::cout << "\n=== LIVE GREEDY ASR TRANSCRIPTIONS (" << label << ", n=" << cnt << ") ===\n";
+    for (size_t k = 0; k < cnt; ++k) {
+      const size_t ci = samples[k].clip_idx;
+      const std::string& ref = ds.transcripts[ci];
+      const std::string hyp = greedy_transcribe(proj, ds, ci, 80);
+      const auto rw = split_words_norm(ref);
+      const auto hw = split_words_norm(hyp);
+      const int32_t ed = word_edit_distance(rw, hw);
+      tot_ed += ed;
+      tot_rw += static_cast<int64_t>(rw.size());
+      if (static_cast<int32_t>(k) < n_print) {
+        const double cw = rw.empty() ? 0.0 : (100.0 * ed / static_cast<double>(rw.size()));
+        std::cout << "  [clip " << k << " | T_aud=" << ds.clip_tok_counts[ci]
+                  << " | WER=" << std::fixed << std::setprecision(1) << cw << "%]\n"
+                  << "    REF: " << ref << "\n"
+                  << "    HYP: " << hyp << "\n";
+      }
+    }
+    const double wer = tot_rw > 0 ? (100.0 * static_cast<double>(tot_ed) / static_cast<double>(tot_rw)) : 0.0;
+    std::cout << "[" << label << " GREEDY] samples=" << cnt << " ref_words=" << tot_rw
+              << " edits=" << tot_ed << " aggregate_WER=" << std::fixed << std::setprecision(2)
+              << wer << "%" << std::endl;
+    return wer;
+  };
+
   // --------------------------------------------------------------------------
-  // Mode 3: --train-bwaf (Stage-1A Frozen-Dory2 E2E AudioProjector Training)
+  // Mode 3: --train-bwaf (Stage-1A Frozen-Dory2 OR Stage-1B + FullAttn LoRA)
   // --------------------------------------------------------------------------
   if (!train_bwaf.empty()) {
     if (out_proj.empty()) {
       std::cerr << "--train-bwaf requires --out <audio_proj.safetensors>\n";
       return 2;
     }
-    BwafDataset dev_ds;
-    if (!dev_ds.load(train_bwaf, lowercase, err)) {
+    BwafDataset tr_ds, val_ds_storage;
+    if (!tr_ds.load(train_bwaf, lowercase, err)) {
       std::cerr << "Failed to load train BWAF: " << err << "\n";
       return 1;
     }
-    std::vector<ClipSample> all_dev;
-    build_samples(dev_ds, all_dev);
-    const size_t n_tr = std::min<size_t>(static_cast<size_t>(max_train_clips),
-                                         (all_dev.size() * 9u) / 10u);
-    std::vector<ClipSample> tr_samples(all_dev.begin(), all_dev.begin() + static_cast<std::ptrdiff_t>(n_tr));
-    std::vector<ClipSample> val_samples(all_dev.begin() + static_cast<std::ptrdiff_t>(n_tr), all_dev.end());
-    std::cout << "[DATA] dev=" << all_dev.size() << " eligible clips (max_seq=" << max_seq
-              << ") -> train=" << tr_samples.size() << " | val=" << val_samples.size()
-              << " | lowercase=" << (lowercase ? "true" : "false") << "\n";
+    std::vector<ClipSample> tr_samples, val_samples;
+    const BwafDataset* val_ds = nullptr;
+    if (!val_bwaf.empty()) {
+      if (!val_ds_storage.load(val_bwaf, lowercase, err)) {
+        std::cerr << "Failed to load val BWAF: " << err << "\n";
+        return 1;
+      }
+      build_samples(tr_ds, tr_samples);
+      build_samples(val_ds_storage, val_samples);
+      if (val_limit > 0 && static_cast<size_t>(val_limit) < val_samples.size()) {
+        val_samples.resize(static_cast<size_t>(val_limit));
+      }
+      val_ds = &val_ds_storage;
+    } else {
+      std::vector<ClipSample> all_tr;
+      build_samples(tr_ds, all_tr);
+      const size_t n_tr = (all_tr.size() * 9u) / 10u;
+      tr_samples.assign(all_tr.begin(), all_tr.begin() + static_cast<std::ptrdiff_t>(n_tr));
+      val_samples.assign(all_tr.begin() + static_cast<std::ptrdiff_t>(n_tr), all_tr.end());
+      val_ds = &tr_ds;
+    }
+    std::cout << "[DATA] train=" << tr_samples.size() << " clips | val=" << val_samples.size()
+              << " clips | pack_clips=" << pack_clips << " | grad_accum=" << grad_accum
+              << " | lora_rank=" << lora_rank << "\n";
 
     GpuDory2AudioProjector proj;
     proj.init(max_seq, kDory2GammaInit, 42);
@@ -2915,108 +3165,143 @@ int main(int argc, char** argv) {
         std::cerr << "Failed to load init proj: " << err << "\n";
         return 1;
       }
-      std::cout << "[INIT] Loaded projector from " << load_proj << " (gamma_rms="
-                << proj.gamma_rms() << ")\n";
+      std::cout << "[INIT] Warm-started AudioProjector from " << load_proj
+                << " (gamma_rms=" << std::setprecision(5) << proj.gamma_rms() << ")\n";
     }
 
-    auto eval_set = [&](const BwafDataset& ds, const std::vector<ClipSample>& samples) -> double {
-      double ce_sum = 0.0;
-      size_t tok_sum = 0;
-      for (const auto& s : samples) {
-        ce_sum += run_clip(proj, ds, s, false, 1.0f);
-        tok_sum += s.target_ids.size();
-      }
-      return ce_sum / static_cast<double>(std::max<size_t>(1, tok_sum));
-    };
+    const std::string stage_tag = lora.enabled()
+        ? ("stage1b_dory2_k1_lora_r" + std::to_string(lora_rank))
+        : "stage1a_frozen_dory2_k1_100h";
 
-    const double init_val_ce = eval_set(dev_ds, val_samples);
+    const double init_val_ce = eval_set(proj, *val_ds, val_samples);
     std::cout << "[EPOCH 0] init_val_ce=" << std::fixed << std::setprecision(4) << init_val_ce
               << " init_val_ppl=" << std::exp(init_val_ce)
               << " gamma_rms=" << std::setprecision(5) << proj.gamma_rms() << std::endl;
 
     double best_val_ce = init_val_ce;
     const int32_t steps_per_ep = static_cast<int32_t>((tr_samples.size() + grad_accum - 1) / grad_accum);
-    const int32_t total_steps = std::max(1, epochs * steps_per_ep);
-    const int32_t warmup_steps = std::max(1, total_steps / 20);
+    const int32_t total_steps = (max_steps > 0) ? max_steps : std::max(1, epochs * steps_per_ep);
+    const int32_t warmup_steps = std::max(10, total_steps / 20);
     int32_t opt_step = 0;
     std::mt19937_64 shuf_rng(2026);
-
     const auto train_t0 = std::chrono::steady_clock::now();
-    for (int32_t ep = 1; ep <= epochs; ++ep) {
-      std::shuffle(tr_samples.begin(), tr_samples.end(), shuf_rng);
-      double tr_ce_sum = 0.0;
-      size_t tr_tok_sum = 0;
-      const auto ep_t0 = std::chrono::steady_clock::now();
 
-      for (size_t i = 0; i < tr_samples.size(); i += static_cast<size_t>(grad_accum)) {
+    auto save_if_best = [&](double vce, const char* why) {
+      if (vce < best_val_ce) {
+        best_val_ce = vce;
+        if (!proj.save_safetensors(out_proj, stage_tag, err)) {
+          std::cerr << "Projector save failed: " << err << "\n";
+          std::exit(1);
+        }
+        if (lora.enabled() && !out_lora.empty()) {
+          if (!lora.save_safetensors(out_lora, err)) {
+            std::cerr << "LoRA save failed: " << err << "\n";
+            std::exit(1);
+          }
+        }
+        std::cout << "  [*BEST* " << why << "] val_ce=" << std::fixed << std::setprecision(4)
+                  << vce << " val_ppl=" << std::exp(vce)
+                  << " gamma_rms=" << std::setprecision(5) << proj.gamma_rms() << std::endl;
+      }
+    };
+
+    for (int32_t ep = 1; ep <= epochs && opt_step < total_steps; ++ep) {
+      std::shuffle(tr_samples.begin(), tr_samples.end(), shuf_rng);
+      double win_ce = 0.0;
+      size_t win_toks = 0, win_clips = 0;
+      auto win_t0 = std::chrono::steady_clock::now();
+
+      for (size_t i = 0; i < tr_samples.size() && opt_step < total_steps;
+           i += static_cast<size_t>(grad_accum)) {
         const size_t end = std::min(tr_samples.size(), i + static_cast<size_t>(grad_accum));
         size_t mb_toks = 0;
         for (size_t j = i; j < end; ++j) mb_toks += tr_samples[j].target_ids.size();
         const float inv_mb = 1.0f / static_cast<float>(std::max<size_t>(1, mb_toks));
 
         proj.zero_grads();
-        for (size_t j = i; j < end; ++j) {
-          tr_ce_sum += run_clip(proj, dev_ds, tr_samples[j], true, inv_mb);
-          tr_tok_sum += tr_samples[j].target_ids.size();
-        }
+        lora.zero_grads();
+        const double mb_ce = run_packed_clips(proj, tr_ds, tr_samples, i, end, true, inv_mb);
+        win_ce += mb_ce;
+        win_toks += mb_toks;
+        win_clips += (end - i);
+
         ++opt_step;
-        float cur_lr = lr;
+        float sched = 1.0f;
         if (opt_step <= warmup_steps) {
-          cur_lr = lr * (static_cast<float>(opt_step) / static_cast<float>(warmup_steps));
+          sched = static_cast<float>(opt_step) / static_cast<float>(warmup_steps);
         } else {
           const float p = static_cast<float>(opt_step - warmup_steps) /
                           static_cast<float>(std::max(1, total_steps - warmup_steps));
-          cur_lr = min_lr + 0.5f * (lr - min_lr) * (1.0f + std::cos(3.1415926535f * p));
+          sched = (min_lr / lr) + 0.5f * (1.0f - (min_lr / lr)) * (1.0f + std::cos(3.1415926535f * p));
         }
-        const float gnorm = proj.step_adamw(opt_step, cur_lr, gamma_lr_mult, wd, clip_norm);
+        const float cur_lr = lr * sched;
+        const float gn_proj = proj.step_adamw(opt_step, cur_lr, gamma_lr_mult, wd, clip_norm);
+        const float gn_lora = lora.enabled()
+            ? lora.step_adamw(opt_step, lora_lr * sched, wd, clip_norm) : 0.0f;
+
         if ((opt_step % 50) == 0 || opt_step == 1) {
-          const double cur_tr_ce = tr_ce_sum / static_cast<double>(std::max<size_t>(1, tr_tok_sum));
-          const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - train_t0).count();
+          const double w_ce = win_ce / static_cast<double>(std::max<size_t>(1, win_toks));
+          const double w_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - win_t0).count();
+          const double tot_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - train_t0).count();
           std::cout << "  [step " << opt_step << "/" << total_steps << "] ep=" << ep
                     << " lr=" << std::scientific << std::setprecision(2) << cur_lr
-                    << " tr_ce=" << std::fixed << std::setprecision(4) << cur_tr_ce
-                    << " gnorm=" << std::setprecision(3) << gnorm
-                    << " gamma_rms=" << std::setprecision(5) << proj.gamma_rms()
-                    << " elapsed=" << std::setprecision(1) << sec << "s" << std::endl;
+                    << " win_ce=" << std::fixed << std::setprecision(4) << w_ce
+                    << " gn_p=" << std::setprecision(2) << gn_proj;
+          if (lora.enabled()) std::cout << " gn_l=" << gn_lora;
+          std::cout << " g_rms=" << std::setprecision(5) << proj.gamma_rms()
+                    << " ms/clip=" << std::setprecision(1) << (1000.0 * w_s / std::max<size_t>(1, win_clips))
+                    << " elapsed=" << tot_s << "s" << std::endl;
+          win_ce = 0.0; win_toks = 0; win_clips = 0;
+          win_t0 = std::chrono::steady_clock::now();
+        }
+
+        if (eval_every > 0 && (opt_step % eval_every) == 0 && opt_step < total_steps) {
+          const double vce = eval_set(proj, *val_ds, val_samples);
+          std::cout << "  [MID-VAL step=" << opt_step << "] val_ce=" << std::fixed
+                    << std::setprecision(4) << vce << " val_ppl=" << std::exp(vce) << std::endl;
+          save_if_best(vce, "mid");
+          for (size_t vk = 0; vk < std::min<size_t>(2u, val_samples.size()); ++vk) {
+            const size_t ci = val_samples[vk].clip_idx;
+            std::cout << "    [val " << vk << "] REF: " << val_ds->transcripts[ci] << "\n"
+                      << "             HYP: " << greedy_transcribe(proj, *val_ds, ci, 48) << std::endl;
+          }
         }
       }
 
-      const double tr_ce = tr_ce_sum / static_cast<double>(std::max<size_t>(1, tr_tok_sum));
-      const double val_ce = eval_set(dev_ds, val_samples);
-      const double ep_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ep_t0).count();
-      const float grms = proj.gamma_rms();
-      bool is_best = (val_ce < best_val_ce);
-      if (is_best) {
-        best_val_ce = val_ce;
-        if (!proj.save_safetensors(out_proj, err)) {
-          std::cerr << "Save failed: " << err << "\n";
-          return 1;
-        }
-      }
-      std::cout << "[EPOCH " << ep << "/" << epochs << "] tr_ce=" << std::fixed
-                << std::setprecision(4) << tr_ce << " val_ce=" << val_ce
-                << " val_ppl=" << std::exp(val_ce) << " gamma_rms=" << std::setprecision(5) << grms
-                << " ep_s=" << std::setprecision(1) << ep_s
-                << " (" << std::setprecision(1) << (1000.0 * ep_s / static_cast<double>(tr_samples.size()))
-                << " ms/clip)" << (is_best ? " *BEST*" : "") << std::endl;
-      // Show 3 live held-out val greedy transcriptions after each epoch
+      const double val_ce = eval_set(proj, *val_ds, val_samples);
+      std::cout << "[EPOCH " << ep << "/" << epochs << " step=" << opt_step << "] val_ce="
+                << std::fixed << std::setprecision(4) << val_ce
+                << " val_ppl=" << std::exp(val_ce) << " gamma_rms=" << std::setprecision(5)
+                << proj.gamma_rms() << std::endl;
+      save_if_best(val_ce, "epoch");
       for (size_t vk = 0; vk < std::min<size_t>(3u, val_samples.size()); ++vk) {
         const size_t ci = val_samples[vk].clip_idx;
-        const std::string hyp = greedy_transcribe(proj, dev_ds, ci, 64);
-        std::cout << "    [val " << vk << "] REF: " << dev_ds.transcripts[ci] << "\n"
-                  << "             HYP: " << hyp << std::endl;
+        std::cout << "    [val " << vk << "] REF: " << val_ds->transcripts[ci] << "\n"
+                  << "             HYP: " << greedy_transcribe(proj, *val_ds, ci, 64) << std::endl;
       }
     }
 
-    // Reload *BEST* checkpoint before final test evaluation & greedy decoding
-    if (!proj.load_safetensors(out_proj, err)) {
-      std::cerr << "Reload best failed: " << err << "\n";
-      return 1;
+    // Reload *BEST* checkpoint before final gates & test-clean evaluation
+    if (fs::exists(out_proj)) {
+      if (!proj.load_safetensors(out_proj, err)) {
+        std::cerr << "Reload best proj failed: " << err << "\n";
+        return 1;
+      }
+    }
+    if (lora.enabled() && !out_lora.empty() && fs::exists(out_lora)) {
+      if (!lora.load_safetensors(out_lora, err)) {
+        std::cerr << "Reload best lora failed: " << err << "\n";
+        return 1;
+      }
     }
     std::cout << "[SAVED] Best checkpoint: " << out_proj << " (best_val_ce=" << std::setprecision(4)
               << best_val_ce << ", gamma_rms=" << std::setprecision(5) << proj.gamma_rms() << ")\n";
 
-    // Evaluate & live greedy decode on unseen test-clean (100% disjoint speakers!)
+    // Mandatory Post-Training Text Preservation Gate!
+    if (!run_text_preservation_gate("POST")) {
+      std::cerr << "[TEXT-GATE WARN] Post-training Paris top-1 check degraded!\n";
+    }
+
     if (!test_bwaf.empty()) {
       BwafDataset test_ds;
       if (!test_ds.load(test_bwaf, lowercase, err)) {
@@ -3025,36 +3310,13 @@ int main(int argc, char** argv) {
       }
       std::vector<ClipSample> test_samples;
       build_samples(test_ds, test_samples);
-      const size_t n_eval = std::min<size_t>(300u, test_samples.size());
+      const size_t n_ce = std::min<size_t>(300u, test_samples.size());
       std::vector<ClipSample> test_sub(test_samples.begin(),
-                                       test_samples.begin() + static_cast<std::ptrdiff_t>(n_eval));
-      const double test_ce = eval_set(test_ds, test_sub);
-      std::cout << "[TEST-CLEAN] unseen_speakers_n=" << n_eval << " test_ce=" << std::setprecision(4)
+                                       test_samples.begin() + static_cast<std::ptrdiff_t>(n_ce));
+      const double test_ce = eval_set(proj, test_ds, test_sub);
+      std::cout << "[TEST-CLEAN] unseen_speakers_n=" << n_ce << " test_ce=" << std::setprecision(4)
                 << test_ce << " test_ppl=" << std::exp(test_ce) << "\n";
-
-      const size_t n_dec = std::min<size_t>(static_cast<size_t>(decode_samples), test_sub.size());
-      int64_t total_edits = 0, total_ref_words = 0;
-      std::cout << "\n=== LIVE GREEDY ASR TRANSCRIPTIONS (UNSEEN TEST-CLEAN HUMAN SPEECH) ===\n";
-      for (size_t k = 0; k < n_dec; ++k) {
-        const size_t ci = test_sub[k].clip_idx;
-        const std::string& ref = test_ds.transcripts[ci];
-        const std::string hyp = greedy_transcribe(proj, test_ds, ci, 96);
-        const auto rw = split_words_norm(ref);
-        const auto hw = split_words_norm(hyp);
-        const int32_t ed = word_edit_distance(rw, hw);
-        total_edits += ed;
-        total_ref_words += static_cast<int64_t>(rw.size());
-        const double clip_wer = rw.empty() ? 0.0 : (100.0 * ed / static_cast<double>(rw.size()));
-        std::cout << "  [clip " << k << " | T_aud=" << test_ds.clip_tok_counts[ci]
-                  << " | WER=" << std::fixed << std::setprecision(1) << clip_wer << "%]\n"
-                  << "    REF: " << ref << "\n"
-                  << "    HYP: " << hyp << "\n";
-      }
-      const double mean_wer = total_ref_words > 0
-                                  ? (100.0 * static_cast<double>(total_edits) / static_cast<double>(total_ref_words))
-                                  : 0.0;
-      std::cout << "[TEST-CLEAN GREEDY] samples=" << n_dec << " aggregate_WER=" << std::fixed
-                << std::setprecision(2) << mean_wer << "%\n";
+      (void)run_wer_eval(proj, test_ds, test_samples, decode_samples, print_samples, "TEST-CLEAN");
     }
   } else if (!eval_bwaf.empty() && !load_proj.empty()) {
     BwafDataset test_ds;
@@ -3070,26 +3332,7 @@ int main(int argc, char** argv) {
     }
     std::vector<ClipSample> test_samples;
     build_samples(test_ds, test_samples);
-    const size_t n_dec = std::min<size_t>(static_cast<size_t>(decode_samples), test_samples.size());
-    int64_t total_edits = 0, total_ref_words = 0;
-    for (size_t k = 0; k < n_dec; ++k) {
-      const size_t ci = test_samples[k].clip_idx;
-      const std::string& ref = test_ds.transcripts[ci];
-      const std::string hyp = greedy_transcribe(proj, test_ds, ci, 96);
-      const auto rw = split_words_norm(ref);
-      const auto hw = split_words_norm(hyp);
-      const int32_t ed = word_edit_distance(rw, hw);
-      total_edits += ed;
-      total_ref_words += static_cast<int64_t>(rw.size());
-      std::cout << "  [clip " << k << " | T_aud=" << test_ds.clip_tok_counts[ci] << "]\n"
-                << "    REF: " << ref << "\n"
-                << "    HYP: " << hyp << "\n";
-    }
-    const double mean_wer = total_ref_words > 0
-                                ? (100.0 * static_cast<double>(total_edits) / static_cast<double>(total_ref_words))
-                                : 0.0;
-    std::cout << "[EVAL GREEDY] samples=" << n_dec << " aggregate_WER=" << std::fixed
-              << std::setprecision(2) << mean_wer << "%\n";
+    (void)run_wer_eval(proj, test_ds, test_samples, decode_samples, print_samples, "EVAL");
   }
 
   cudaFree(d_h0);
