@@ -683,45 +683,103 @@ struct Dory2Tokenizer {
 
 struct BwafDataset {
   uint32_t feat_dim = 1024;
+  std::vector<int> fds;
+  std::vector<uint32_t> clip_shard_idx;
+  std::vector<uint64_t> clip_byte_offsets;
   std::vector<uint32_t> clip_tok_counts;
-  std::vector<size_t> clip_tok_offsets;
-  std::vector<uint16_t> all_bf16;
   std::vector<std::string> transcripts;
 
-  bool load(const std::string& path, bool lowercase, std::string& err) {
-    std::ifstream f(path, std::ios::binary);
-    if (!f) { err = "cannot open BWAF0001: " + path; return false; }
+  BwafDataset() = default;
+  BwafDataset(const BwafDataset&) = delete;
+  BwafDataset& operator=(const BwafDataset&) = delete;
+  ~BwafDataset() { close_all(); }
+
+  void close_all() {
+    for (int fd : fds) {
+      if (fd >= 0) ::close(fd);
+    }
+    fds.clear();
+  }
+
+  bool load_one(const std::string& path, bool lowercase, std::string& err) {
+    int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) { err = "cannot open BWAF0001: " + path; return false; }
+    auto read_exact = [&](uint64_t off, void* dst, size_t n) -> bool {
+      char* p = static_cast<char*>(dst);
+      size_t done = 0;
+      while (done < n) {
+        ssize_t r = ::pread(fd, p + done, n - done, static_cast<off_t>(off + done));
+        if (r <= 0) return false;
+        done += static_cast<size_t>(r);
+      }
+      return true;
+    };
+
     uint64_t magic = 0, n_clips = 0, tot_toks = 0;
     uint32_t fdim = 0, flags = 0;
-    f.read(reinterpret_cast<char*>(&magic), 8);
-    f.read(reinterpret_cast<char*>(&n_clips), 8);
-    f.read(reinterpret_cast<char*>(&tot_toks), 8);
-    f.read(reinterpret_cast<char*>(&fdim), 4);
-    f.read(reinterpret_cast<char*>(&flags), 4);
-    if (!f || magic != kMagicBwaf0001 || fdim != static_cast<uint32_t>(kAudioInDim)) {
+    uint8_t hdr[32];
+    if (!read_exact(0, hdr, sizeof(hdr))) {
+      ::close(fd);
+      err = "truncated BWAF0001 header in: " + path;
+      return false;
+    }
+    std::memcpy(&magic, hdr + 0, 8);
+    std::memcpy(&n_clips, hdr + 8, 8);
+    std::memcpy(&tot_toks, hdr + 16, 8);
+    std::memcpy(&fdim, hdr + 24, 4);
+    std::memcpy(&flags, hdr + 28, 4);
+    (void)flags;
+    if (magic != kMagicBwaf0001 || fdim != static_cast<uint32_t>(kAudioInDim)) {
+      ::close(fd);
       err = "invalid BWAF0001 header in: " + path;
       return false;
     }
     feat_dim = fdim;
-    clip_tok_counts.resize(static_cast<size_t>(n_clips));
+    std::vector<uint32_t> counts(static_cast<size_t>(n_clips));
     std::vector<uint32_t> text_lens(static_cast<size_t>(n_clips));
-    f.read(reinterpret_cast<char*>(clip_tok_counts.data()), static_cast<std::streamsize>(n_clips * 4u));
-    f.read(reinterpret_cast<char*>(text_lens.data()), static_cast<std::streamsize>(n_clips * 4u));
-    all_bf16.resize(static_cast<size_t>(tot_toks) * feat_dim);
-    f.read(reinterpret_cast<char*>(all_bf16.data()),
-           static_cast<std::streamsize>(all_bf16.size() * 2u));
+    const uint64_t counts_off = 32u;
+    const uint64_t tlens_off = counts_off + n_clips * 4u;
+    const uint64_t bf16_off = tlens_off + n_clips * 4u;
+    const uint64_t bf16_bytes = tot_toks * static_cast<uint64_t>(feat_dim) * 2u;
+    const uint64_t txt_off_file = bf16_off + bf16_bytes;
+    if ((n_clips > 0 && !read_exact(counts_off, counts.data(), static_cast<size_t>(n_clips * 4u))) ||
+        (n_clips > 0 && !read_exact(tlens_off, text_lens.data(), static_cast<size_t>(n_clips * 4u)))) {
+      ::close(fd);
+      err = "truncated BWAF0001 index in: " + path;
+      return false;
+    }
     size_t sum_tl = 0;
     for (uint32_t l : text_lens) sum_tl += l;
     std::string raw_txt(sum_tl, '\0');
-    if (sum_tl > 0) f.read(raw_txt.data(), static_cast<std::streamsize>(sum_tl));
-    if (!f) { err = "truncated BWAF0001 body: " + path; return false; }
+    if (sum_tl > 0 && !read_exact(txt_off_file, raw_txt.data(), sum_tl)) {
+      ::close(fd);
+      err = "truncated BWAF0001 transcripts in: " + path;
+      return false;
+    }
+    // Verify file covers full BF16 body
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || static_cast<uint64_t>(st.st_size) < txt_off_file + sum_tl) {
+      ::close(fd);
+      err = "truncated BWAF0001 body in: " + path;
+      return false;
+    }
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
 
-    clip_tok_offsets.resize(static_cast<size_t>(n_clips));
-    transcripts.resize(static_cast<size_t>(n_clips));
-    size_t tok_off = 0, txt_off = 0;
+    const uint32_t shard_idx = static_cast<uint32_t>(fds.size());
+    fds.push_back(fd);
+    const size_t base = clip_tok_counts.size();
+    clip_tok_counts.resize(base + static_cast<size_t>(n_clips));
+    clip_shard_idx.resize(base + static_cast<size_t>(n_clips));
+    clip_byte_offsets.resize(base + static_cast<size_t>(n_clips));
+    transcripts.resize(base + static_cast<size_t>(n_clips));
+
+    uint64_t tok_off = 0;
+    size_t txt_off = 0;
     for (size_t i = 0; i < static_cast<size_t>(n_clips); ++i) {
-      clip_tok_offsets[i] = tok_off;
-      tok_off += clip_tok_counts[i];
+      clip_tok_counts[base + i] = counts[i];
+      clip_shard_idx[base + i] = shard_idx;
+      clip_byte_offsets[base + i] = bf16_off + tok_off * static_cast<uint64_t>(feat_dim) * 2u;
+      tok_off += counts[i];
       std::string t = raw_txt.substr(txt_off, text_lens[i]);
       txt_off += text_lens[i];
       if (lowercase) {
@@ -729,9 +787,55 @@ struct BwafDataset {
           if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
         }
       }
-      transcripts[i] = std::move(t);
+      transcripts[base + i] = std::move(t);
     }
     return true;
+  }
+
+  bool load(const std::string& paths_csv, bool lowercase, std::string& err) {
+    close_all();
+    clip_shard_idx.clear();
+    clip_byte_offsets.clear();
+    clip_tok_counts.clear();
+    transcripts.clear();
+    size_t start = 0;
+    while (start <= paths_csv.size()) {
+      size_t comma = paths_csv.find(',', start);
+      std::string part = (comma == std::string::npos)
+          ? paths_csv.substr(start)
+          : paths_csv.substr(start, comma - start);
+      if (!part.empty()) {
+        if (!load_one(part, lowercase, err)) return false;
+      }
+      if (comma == std::string::npos) break;
+      start = comma + 1;
+    }
+    if (clip_tok_counts.empty()) {
+      err = "no clips loaded from: " + paths_csv;
+      return false;
+    }
+    return true;
+  }
+
+  void append_clip_bf16(size_t clip_idx, std::vector<uint16_t>& dst) const {
+    const size_t n_elems = static_cast<size_t>(clip_tok_counts[clip_idx]) * feat_dim;
+    const size_t n_bytes = n_elems * 2u;
+    const size_t old_sz = dst.size();
+    dst.resize(old_sz + n_elems);
+    const int fd = fds[clip_shard_idx[clip_idx]];
+    const uint64_t off = clip_byte_offsets[clip_idx];
+    char* p = reinterpret_cast<char*>(dst.data() + old_sz);
+    size_t done = 0;
+    while (done < n_bytes) {
+      ssize_t r = ::pread(fd, p + done, n_bytes - done, static_cast<off_t>(off + done));
+      if (r <= 0) {
+        std::cerr << "BWAF pread failed for clip " << clip_idx << "\n";
+        std::exit(1);
+      }
+      done += static_cast<size_t>(r);
+    }
+    // Keep unified-memory OS page cache flat across multi-100h sharded datasets
+    ::posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(n_bytes), POSIX_FADV_DONTNEED);
   }
 };
 
@@ -3011,8 +3115,7 @@ int main(int argc, char** argv) {
           sup_rows.push_back(ls + static_cast<int32_t>(k));
           sup_tgts.push_back(s.target_ids[k]);
         }
-        const uint16_t* fp = ds.all_bf16.data() + ds.clip_tok_offsets[s.clip_idx] * kAudioInDim;
-        packed_feats.insert(packed_feats.end(), fp, fp + static_cast<size_t>(s.n_aud) * kAudioInDim);
+        ds.append_clip_bf16(s.clip_idx, packed_feats);
         cur_T = static_cast<int32_t>(packed_ids.size());
         cur_sup += n_sup;
         cur_aud += s.n_aud;
@@ -3068,8 +3171,9 @@ int main(int argc, char** argv) {
     prompt.insert(prompt.end(), static_cast<size_t>(na), 0);
     prompt.insert(prompt.end(), suffix_ids.begin(), suffix_ids.end());
 
-    const uint16_t* feat_ptr = ds.all_bf16.data() + ds.clip_tok_offsets[clip_idx] * kAudioInDim;
-    proj.forward_bf16(cb, feat_ptr, na);
+    std::vector<uint16_t> clip_feats;
+    ds.append_clip_bf16(clip_idx, clip_feats);
+    proj.forward_bf16(cb, clip_feats.data(), na);
 
     std::vector<int32_t> gen;
     for (int32_t step = 0; step < max_new; ++step) {
@@ -3332,7 +3436,16 @@ int main(int argc, char** argv) {
     }
     std::vector<ClipSample> test_samples;
     build_samples(test_ds, test_samples);
-    (void)run_wer_eval(proj, test_ds, test_samples, decode_samples, print_samples, "EVAL");
+    const size_t n_ce = std::min<size_t>(static_cast<size_t>(val_limit > 0 ? val_limit : 300), test_samples.size());
+    std::vector<ClipSample> test_sub(test_samples.begin(),
+                                     test_samples.begin() + static_cast<std::ptrdiff_t>(n_ce));
+    const double eval_ce = eval_set(proj, test_ds, test_sub);
+    std::cout << "[EVAL-SET] clips_n=" << n_ce << " eval_ce=" << std::fixed << std::setprecision(4)
+              << eval_ce << " eval_ppl=" << std::exp(eval_ce)
+              << " gamma_rms=" << std::setprecision(5) << proj.gamma_rms() << std::endl;
+    if (decode_samples > 0) {
+      (void)run_wer_eval(proj, test_ds, test_samples, decode_samples, print_samples, "EVAL");
+    }
   }
 
   cudaFree(d_h0);
